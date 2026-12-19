@@ -10,7 +10,10 @@ import socketserver
 import subprocess
 import sys
 import threading
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef]
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
