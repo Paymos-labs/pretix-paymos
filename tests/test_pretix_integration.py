@@ -1,0 +1,908 @@
+"""End-to-end pretix plugin, payment provider, security binding, and webhook lifecycle tests."""
+
+from __future__ import annotations
+
+import http.server
+import importlib.metadata
+import io
+import json
+import socketserver
+import subprocess
+import sys
+import threading
+import tomllib
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import pretix_paymos
+from pretix_paymos.apps import PluginApp, PretixPluginMeta
+from pretix_paymos.payment import (
+    SECRET_REDACTED,
+    OrderPaymentStates,
+    OrderRefundStates,
+    PaymentException,
+    PaymosPaymentProvider,
+    ValidationError,
+    _build_external_order_id,
+    _truncate_utf16,
+)
+from pretix_paymos.signals import register_payment_provider
+from pretix_paymos.signing import utf16_len
+from pretix_paymos.urls import event_patterns, urlpatterns
+from pretix_paymos.views import PaymosWebhookView, paymos_webhook_view
+from pretix_paymos.webhooks import EventDeduplicator, build_webhook_signature_header
+
+
+@dataclass
+class _MockOrganizer:
+    slug: str = "acme"
+
+
+@dataclass
+class _MockItem:
+    name: str
+
+
+@dataclass
+class _MockPosition:
+    item: _MockItem
+    price: Decimal
+
+
+@dataclass
+class _MockOrder:
+    code: str
+    email: str = "attendee@example.com"
+    positions: list[_MockPosition] = field(default_factory=list)
+    event: Any = None
+    testmode: bool | None = None
+    pending_sum: Decimal | None = None
+    logged_actions: list[tuple[str, Any]] = field(default_factory=list)
+
+    def log_action(self, action: str, data: Any = None) -> None:
+        self.logged_actions.append((action, data))
+
+
+class QuotaExceededException(Exception):
+    """Simulated pretix Quota.QuotaExceededException."""
+
+
+@dataclass
+class _MockOrderPayment:
+    order: _MockOrder
+    amount: Decimal
+    local_id: int = 1
+    state: str = OrderPaymentStates.PAYMENT_STATE_CREATED
+    info_data: dict[str, Any] = field(default_factory=dict)
+    confirm_calls: int = 0
+    fail_calls: int = 0
+    save_calls: int = 0
+    raise_quota_on_confirm: bool = False
+
+    @property
+    def full_id(self) -> str:
+        return f"{self.order.code}-P-{self.local_id}"
+
+    def save(self, update_fields: list[str] | None = None) -> None:
+        del update_fields
+        self.save_calls += 1
+
+    def confirm(self) -> None:
+        if self.raise_quota_on_confirm:
+            raise QuotaExceededException("No tickets left")
+        self.confirm_calls += 1
+        self.state = OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+
+    def fail(self, log_data: dict[str, Any] | None = None) -> None:
+        del log_data
+        self.fail_calls += 1
+        self.state = OrderPaymentStates.PAYMENT_STATE_FAILED
+
+
+@dataclass
+class _MockOrderRefund:
+    order: _MockOrder
+    payment: _MockOrderPayment
+    amount: Decimal
+    local_id: int = 1
+    state: str = OrderRefundStates.REFUND_STATE_CREATED
+    info_data: dict[str, Any] = field(default_factory=dict)
+    done_calls: int = 0
+    save_calls: int = 0
+
+    @property
+    def full_id(self) -> str:
+        return f"{self.order.code}-R-{self.local_id}"
+
+    def save(self, update_fields: list[str] | None = None) -> None:
+        del update_fields
+        self.save_calls += 1
+
+    def done(self) -> None:
+        self.done_calls += 1
+        self.state = OrderRefundStates.REFUND_STATE_DONE
+
+
+@dataclass
+class _MockEvent:
+    slug: str
+    currency: str
+    settings: dict[str, Any]
+    pk: int = 1
+    testmode: bool = False
+    organizer: _MockOrganizer = field(default_factory=_MockOrganizer)
+    paymos_payments: list[_MockOrderPayment] = field(default_factory=list)
+    paymos_refunds: list[_MockOrderRefund] = field(default_factory=list)
+
+
+@dataclass
+class _MockHttpRequest:
+    method: str
+    body: bytes
+    headers: dict[str, str] = field(default_factory=dict)
+    event: Any = None
+    META: dict[str, str] = field(default_factory=dict)
+
+
+class _ChunkedMockRequest:
+    """Simulates a chunked HTTP request where request.body must NEVER be read unbounded."""
+
+    def __init__(self, method: str, stream_bytes: bytes, event: Any, headers: dict[str, str] | None = None) -> None:
+        self.method = method
+        self.event = event
+        self.headers = headers or {}
+        self.META: dict[str, str] = {}
+        self._stream = io.BytesIO(stream_bytes)
+        self._read_started = False
+        self.read_calls: list[int] = []
+        self.body_accessed = False
+
+    def read(self, size: int = -1) -> bytes:
+        self._read_started = True
+        self.read_calls.append(size)
+        return self._stream.read(size)
+
+    @property
+    def body(self) -> bytes:
+        self.body_accessed = True
+        raise AssertionError("Unbounded request.body must not be touched for unread streaming requests")
+
+
+class _MockPaymosServer:
+    def __init__(self, handler_cls: type[http.server.BaseHTTPRequestHandler]) -> None:
+        self._server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler_cls)
+        self._server.daemon_threads = True
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _MockPaymosServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+def _synth_live_key(suffix: str) -> str:
+    return "pk_" + "live_" + suffix
+
+
+def _synth_live_secret(suffix: str) -> str:
+    return "sk_" + "live_" + suffix
+
+
+def test_c1_boot_import_never_triggers_app_registry_not_ready() -> None:
+    """Simulate real pretix Django boot where importing pretix.base.models raises AppRegistryNotReady."""
+    pkg_root = str(Path(__file__).parent.parent)
+    probe = r"""
+import importlib.abc, sys
+
+class AppRegistryNotReady(RuntimeError):
+    pass
+
+class _BlockModelsFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname in ("pretix.base.models", "pretix.base.payment"):
+            raise AppRegistryNotReady("Apps aren't loaded yet.")
+        return None
+
+sys.meta_path.insert(0, _BlockModelsFinder())
+import pretix_paymos
+assert not hasattr(pretix_paymos, "default_app_config")
+assert pretix_paymos.PretixPluginMeta.name == "Paymos Crypto Payments"
+assert pretix_paymos.PluginApp.default is True
+assert "pretix_paymos.payment" not in sys.modules
+assert "pretix_paymos.views" not in sys.modules
+# Lazy PEP 562 access works once needed:
+assert pretix_paymos.PaymosPaymentProvider.identifier == "paymos"
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=pkg_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Boot import probe failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+
+
+def test_c2_plugin_metadata_signals_urls_and_entry_point() -> None:
+    assert PluginApp.name == "pretix_paymos"
+    assert PluginApp.default is True
+    assert PluginApp.PretixPluginMeta is PretixPluginMeta
+    assert pretix_paymos.PretixPluginMeta is PretixPluginMeta
+    assert PretixPluginMeta.name == "Paymos Crypto Payments"
+    assert PretixPluginMeta.author == "Paymos Labs"
+    assert PretixPluginMeta.visible is True
+    assert PretixPluginMeta.version == "1.0.0"
+    assert PretixPluginMeta.category == "PAYMENT"
+    assert PretixPluginMeta.compatibility == "pretix>=2024.1.0"
+
+    app = PluginApp()
+    app.ready()
+    assert register_payment_provider(sender=None) is PaymosPaymentProvider
+
+    # C2: event_patterns holds webhook route; urlpatterns MUST remain empty (never duplicated).
+    assert len(event_patterns) == 1
+    assert urlpatterns == []
+    assert getattr(PaymosWebhookView, "csrf_exempt", False) is True
+    assert getattr(paymos_webhook_view, "csrf_exempt", False) is True
+
+    # R2-M2: verify payment.py imports safelink from real pretix.base.views.redirect.
+    payment_src = (Path(__file__).parent.parent / "pretix_paymos" / "payment.py").read_text(encoding="utf-8")
+    assert "from pretix.base.views.redirect import safelink" in payment_src
+
+    pyproject = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["entry-points"]["pretix.plugin"] == {
+        "pretix_paymos": "pretix_paymos:PretixPluginMeta"
+    }
+
+    eps = importlib.metadata.entry_points(group="pretix.plugin")
+    matching = [ep for ep in eps if ep.name == "pretix_paymos"]
+    if matching:
+        assert matching[0].load() is PretixPluginMeta
+
+
+def test_h1_h7_m3_l2_settings_clean_testmode_guard_and_helpers() -> None:
+    live_key = _synth_live_key("demo")
+    live_secret = _synth_live_secret("demo")
+
+    sandbox_event = _MockEvent(
+        slug="conf2026",
+        currency="USD",
+        testmode=True,
+        settings={
+            "payment_paymos_project_id": "prj_1",
+            "payment_paymos_api_key": "pk_test_demo",
+            "payment_paymos_api_secret": "sk_test_demo",
+            "payment_paymos_webhook_secret": "whsec_demo_1",
+        },
+    )
+    provider = PaymosPaymentProvider(sandbox_event)
+    assert list(provider.settings_form_fields.keys()) == [
+        "project_id",
+        "api_key",
+        "api_secret",
+        "webhook_secret",
+        "previous_webhook_secret",
+        "webhook_tolerance_seconds",
+        "preferred_network",
+        "customer_fee_percent",
+    ]
+    assert provider.test_mode_message is not None
+    assert "Sandbox" in str(provider.test_mode_message)
+    assert provider.is_allowed(None, total=Decimal("10.00")) is True
+    assert provider.is_allowed(None, total=Decimal("0.00")) is False
+    assert provider.order_change_allowed(_MockOrder(code="T1", testmode=True, pending_sum=Decimal("10.00"))) is True
+
+    # H1: settings_form_clean preserves unchanged SECRET_REDACTED secrets and validates new values.
+    cleaned = provider.settings_form_clean(
+        {
+            "payment_paymos_project_id": "prj_1",
+            "payment_paymos_api_key": "pk_test_demo",
+            "payment_paymos_api_secret": SECRET_REDACTED,
+            "payment_paymos_webhook_secret": SECRET_REDACTED,
+            "payment_paymos_previous_webhook_secret": "",
+            "payment_paymos_webhook_tolerance_seconds": 600,
+            "payment_paymos_customer_fee_percent": 50,
+        }
+    )
+    assert cleaned["payment_paymos_webhook_tolerance_seconds"] == 600
+
+    # H1: settings_form_clean rejects env mismatch, payout keys, widget keys, bad whsec, bad tolerance.
+    with pytest.raises(ValidationError):
+        provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_1",
+                "payment_paymos_api_key": live_key,
+                "payment_paymos_api_secret": "sk_test_demo",
+                "payment_paymos_webhook_secret": "whsec_demo_1",
+            }
+        )
+    with pytest.raises(ValidationError):
+        provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_1",
+                "payment_paymos_api_key": "rk_test_payout",
+                "payment_paymos_api_secret": "sk_test_demo",
+                "payment_paymos_webhook_secret": "whsec_demo_1",
+            }
+        )
+    with pytest.raises(ValidationError):
+        provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_1",
+                "payment_paymos_api_key": "pk_test_demo",
+                "payment_paymos_api_secret": "sk_test_demo",
+                "payment_paymos_webhook_secret": "bad_secret",
+            }
+        )
+    with pytest.raises(ValidationError):
+        provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_1",
+                "payment_paymos_api_key": "pk_test_demo",
+                "payment_paymos_api_secret": "sk_test_demo",
+                "payment_paymos_webhook_secret": "whsec_demo_1",
+                "payment_paymos_webhook_tolerance_seconds": 999999,
+            }
+        )
+
+    # H7: Live key is STRICTLY disallowed in testmode events AND testmode orders (incl. execute_payment).
+    live_in_test_event = _MockEvent(
+        slug="testlive",
+        currency="USD",
+        testmode=True,
+        settings={
+            "payment_paymos_project_id": "prj_live",
+            "payment_paymos_api_key": live_key,
+            "payment_paymos_api_secret": live_secret,
+            "payment_paymos_webhook_secret": "whsec_live_1",
+        },
+    )
+    live_provider = PaymosPaymentProvider(live_in_test_event)
+    assert live_provider.test_mode_message is None
+    assert live_provider.is_allowed(None, total=Decimal("25.00")) is False
+    assert live_provider.order_change_allowed(_MockOrder(code="L1", testmode=True)) is False
+    with pytest.raises(PaymentException, match="Live Paymos API keys"):
+        live_provider.execute_payment(
+            None,
+            _MockOrderPayment(order=_MockOrder(code="L1", testmode=True), amount=Decimal("25.00")),
+        )
+
+    # Unsupported event currency -> is_allowed False.
+    bad_curr_event = _MockEvent(slug="btc", currency="BTC", settings=dict(sandbox_event.settings))
+    assert PaymosPaymentProvider(bad_curr_event).is_allowed(None, total=Decimal("10.00")) is False
+
+    # C5 & M3: wgt_* slug prefixed safely + UTF-16 truncation handles astral characters.
+    wgt_event = _MockEvent(slug="wgt_event", currency="USD", settings={})
+    wgt_payment = _MockOrderPayment(order=_MockOrder(code="ORD1"), amount=Decimal("10.00"))
+    ext_id = _build_external_order_id(wgt_event, wgt_payment)
+    assert ext_id.startswith("pretix-wgt_event-")
+    assert utf16_len(ext_id) <= 128
+
+    astral = "\U0001f3ab" * 80  # 160 UTF-16 code units
+    truncated = _truncate_utf16(astral, 128)
+    assert utf16_len(truncated) == 128
+    assert len(truncated) == 64
+
+    # L2: settings_content_render, matching_id, refund_matching_id, refund_control_render.
+    assert "/acme/conf2026/paymos/webhook/" in str(provider.settings_content_render(None))
+    sample_pay = _MockOrderPayment(
+        order=_MockOrder(code="M1"),
+        amount=Decimal("10.00"),
+        info_data={"invoice_id": "inv_match_1"},
+    )
+    sample_ref = _MockOrderRefund(
+        order=_MockOrder(code="M1"),
+        payment=sample_pay,
+        amount=Decimal("10.00"),
+        info_data={"withdrawal_id": "wdr_match_1", "invoice_id": "inv_match_1", "status": "created"},
+    )
+    assert provider.matching_id(sample_pay) == "inv_match_1"
+    assert provider.refund_matching_id(sample_ref) == "wdr_match_1"
+    assert "wdr_match_1" in str(provider.refund_control_render(None, sample_ref))
+
+
+def test_h8_payment_cancel_and_refund_state_transitions() -> None:
+    api_calls: list[dict[str, Any]] = []
+
+    class PaymosMockHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            api_calls.append({"path": self.path, "body": body})
+
+            if self.path == "/v1/invoices":
+                self._write_json(
+                    201,
+                    {
+                        "invoice_id": "inv_pretix_001",
+                        "project_id": body["project_id"],
+                        "status": "awaiting_client",
+                        "is_test": True,
+                        "payment_url": "https://checkout.paymos.io/invoice/inv_pretix_001",
+                    },
+                )
+            elif self.path == "/v1/invoices/inv_pretix_001/cancel":
+                self._write_json(200, {"invoice_id": "inv_pretix_001", "status": "cancelled"})
+            elif self.path == "/v1/refunds":
+                status = "failed" if body.get("external_order_id", "").endswith("-R-3") else "created"
+                self._write_json(
+                    201,
+                    {
+                        "withdrawal_id": "wdr_pretix_ref_1",
+                        "invoice_id": body["invoice_id"],
+                        "mode": body["mode"],
+                        "amount": "99.00",
+                        "currency": "USDT",
+                        "network": "TON",
+                        "status": status,
+                        "is_test": True,
+                    },
+                )
+            else:
+                self._write_json(404, {"title": "Not Found", "status": 404, "detail": "Not found", "code": "not_found"})
+
+        def _write_json(self, status: int, data: dict[str, Any]) -> None:
+            payload = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with _MockPaymosServer(PaymosMockHandler) as srv:
+        event = _MockEvent(
+            slug="pycon2026",
+            currency="USD",
+            settings={
+                "payment_paymos_project_id": "prj_pretix_1",
+                "payment_paymos_api_key": "pk_test_pretix",
+                "payment_paymos_api_secret": "sk_test_pretix",
+                "payment_paymos_webhook_secret": "whsec_primary_secret",
+                "payment_paymos_preferred_network": "TON",
+                "payment_paymos_customer_fee_percent": 25,
+            },
+        )
+        provider = PaymosPaymentProvider(event, api_base_url=srv.base_url, allow_loopback_http=True)
+        order = _MockOrder(
+            code="AB12C",
+            email="buyer@example.com",
+            event=event,
+            positions=[_MockPosition(item=_MockItem("Standard Ticket"), price=Decimal("99.00"))],
+        )
+        payment = _MockOrderPayment(order=order, amount=Decimal("99.00"), local_id=1)
+
+        # H8: execute_payment sets PAYMENT_STATE_PENDING.
+        redirect_url = provider.execute_payment(None, payment)
+        assert redirect_url == "https://checkout.paymos.io/invoice/inv_pretix_001"
+        assert payment.state == OrderPaymentStates.PAYMENT_STATE_PENDING
+        assert "network" not in api_calls[0]["body"]
+
+        # Cancel pending payment -> CANCELED; second cancel is idempotent (no extra API call).
+        provider.cancel_payment(payment, reason="Customer canceled checkout")
+        assert payment.state == OrderPaymentStates.PAYMENT_STATE_CANCELED
+        calls_before = len(api_calls)
+        provider.cancel_payment(payment)
+        assert len(api_calls) == calls_before
+
+        # H8: Confirmed/refunded payment cannot be canceled!
+        payment.state = OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+        with pytest.raises(PaymentException, match="already confirmed"):
+            provider.cancel_payment(payment)
+
+        # H8: execute_refund sets REFUND_STATE_TRANSIT on created and REFUND_STATE_FAILED on immediate failure.
+        full_refund = _MockOrderRefund(order=order, payment=payment, amount=Decimal("99.00"), local_id=2)
+        provider.execute_refund(full_refund)
+        assert full_refund.state == OrderRefundStates.REFUND_STATE_TRANSIT
+        assert full_refund.info_data["withdrawal_id"] == "wdr_pretix_ref_1"
+
+        failed_refund = _MockOrderRefund(order=order, payment=payment, amount=Decimal("99.00"), local_id=3)
+        provider.execute_refund(failed_refund)
+        assert failed_refund.state == OrderRefundStates.REFUND_STATE_FAILED
+
+
+def test_c3_c4_h2_h8_h9_m2_l3_webhook_hardening_and_canonical_lifecycle() -> None:
+    primary_secret = "whsec_primary_pretix"
+    previous_secret = "whsec_previous_pretix"
+    live_key = _synth_live_key("live1")
+    now = 1700000000
+
+    event = _MockEvent(
+        slug="ev1",
+        pk=10,
+        currency="USD",
+        settings={
+            "payment_paymos_project_id": "prj_ev1",
+            "payment_paymos_api_key": live_key,
+            "payment_paymos_webhook_secret": primary_secret,
+            "payment_paymos_previous_webhook_secret": "   ",  # M2: whitespace-only -> None
+            "payment_paymos_webhook_tolerance_seconds": "   ",  # M2: whitespace-only -> default 300
+        },
+    )
+    order1 = _MockOrder(code="ORD1", event=event, testmode=False)
+    pay_live = _MockOrderPayment(
+        order=order1,
+        amount=Decimal("25.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={
+            "invoice_id": "inv_live_1",
+            "external_order_id": "ev1-ORD1-P-1",
+            "currency": "USD",
+            "is_test": False,
+        },
+    )
+    pay_over = _MockOrderPayment(
+        order=_MockOrder(code="ORD2", event=event, testmode=False),
+        amount=Decimal("30.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_over_1", "currency": "USD", "is_test": False},
+    )
+    pay_under = _MockOrderPayment(
+        order=_MockOrder(code="ORD3", event=event, testmode=False),
+        amount=Decimal("40.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_under_1", "currency": "USD", "is_test": False},
+    )
+    pay_exp = _MockOrderPayment(
+        order=_MockOrder(code="ORD4", event=event, testmode=False),
+        amount=Decimal("45.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_exp_1", "currency": "USD", "is_test": False},
+    )
+    pay_canc = _MockOrderPayment(
+        order=_MockOrder(code="ORD5", event=event, testmode=False),
+        amount=Decimal("50.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_canc_1", "currency": "USD", "is_test": False},
+    )
+    pay_quota = _MockOrderPayment(
+        order=_MockOrder(code="ORD6", event=event, testmode=False),
+        amount=Decimal("60.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_quota_1", "currency": "USD", "is_test": False},
+        raise_quota_on_confirm=True,
+    )
+    refund_wdr = _MockOrderRefund(
+        order=order1,
+        payment=pay_live,
+        amount=Decimal("25.00"),
+        state=OrderRefundStates.REFUND_STATE_TRANSIT,
+        info_data={"withdrawal_id": "wdr_ref_1", "invoice_id": "inv_live_1", "is_test": False},
+    )
+    refund_rewound = _MockOrderRefund(
+        order=_MockOrder(code="ORD2", event=event, testmode=False),
+        payment=pay_over,
+        amount=Decimal("30.00"),
+        state=OrderRefundStates.REFUND_STATE_TRANSIT,
+        info_data={"withdrawal_id": "wdr_ref_2", "invoice_id": "inv_over_1", "is_test": False},
+    )
+    event.paymos_payments = [pay_live, pay_over, pay_under, pay_exp, pay_canc, pay_quota]
+    event.paymos_refunds = [refund_wdr, refund_rewound]
+
+    dedup = EventDeduplicator()
+    view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=dedup)
+
+    def _deliver(
+        event_id: str,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        secret: str = primary_secret,
+        target_event: Any = event,
+        view_fn: Any = view,
+    ) -> Any:
+        raw = json.dumps(
+            {
+                "event_id": event_id,
+                "event_type": event_type,
+                "version": 1,
+                "occurred_at": now,
+                "data": data,
+            }
+        ).encode("utf-8")
+        sig = build_webhook_signature_header(secret, now, raw)
+        return view_fn(
+            _MockHttpRequest(
+                method="POST",
+                body=raw,
+                headers={"X-Webhook-Signature": sig},
+                event=target_event,
+            )
+        )
+
+    # C4: Malformed Content-Length -> 400 invalid_content_length.
+    for bad_cl in ("abc", "-5", "10, 10"):
+        resp_bad_cl = view(
+            _MockHttpRequest(method="POST", body=b"{}", headers={"Content-Length": bad_cl}, event=event)
+        )
+        assert resp_bad_cl.status_code == 400
+        assert resp_bad_cl.json()["code"] == "invalid_content_length"
+
+    # C4: Chunked unread stream > 1 MiB reads at most max_bytes+1 without touching request.body!
+    chunked_req = _ChunkedMockRequest("POST", b"x" * (1024 * 1024 + 500), event=event)
+    resp_chunked_413 = view(chunked_req)
+    assert resp_chunked_413.status_code == 413
+    assert resp_chunked_413.json()["code"] == "payload_too_large"
+    assert chunked_req.read_calls == [1024 * 1024 + 1]
+    assert chunked_req.body_accessed is False
+
+    # M2: Non-ASCII / malformed tolerance string returns uniform 401.
+    bad_tol_event = _MockEvent(
+        slug="badtol",
+        currency="USD",
+        settings={
+            "payment_paymos_webhook_secret": primary_secret,
+            "payment_paymos_webhook_tolerance_seconds": "\u0661\u0662",  # non-ASCII digits
+        },
+    )
+    resp_bad_tol = _deliver("evt_tol", "invoice.paid", {"invoice_id": "inv_live_1"}, target_event=bad_tol_event)
+    assert resp_bad_tol.status_code == 401
+    assert resp_bad_tol.json()["code"] == "invalid_signature"
+
+    # C3: Sandbox-pays-Live attack MUST be blocked without confirming!
+    resp_sb = _deliver(
+        "evt_sb_attack",
+        "invoice.paid",
+        {
+            "invoice_id": "inv_live_1",
+            "project_id": "prj_ev1",
+            "status": "paid",
+            "is_test": True,
+            "order": {"external_id": "ev1-ORD1-P-1", "amount": "25.00", "currency": "USD"},
+        },
+    )
+    assert resp_sb.json()["action"] == "binding_mismatch"
+    assert pay_live.state == OrderPaymentStates.PAYMENT_STATE_PENDING
+    assert pay_live.confirm_calls == 0
+
+    # C3: Cross-project project_id mismatch blocked!
+    resp_prj = _deliver(
+        "evt_prj_attack",
+        "invoice.paid",
+        {"invoice_id": "inv_live_1", "project_id": "prj_other", "status": "paid", "is_test": False},
+    )
+    assert resp_prj.json()["action"] == "binding_mismatch"
+    assert pay_live.confirm_calls == 0
+
+    # C3: Amount mismatch blocked!
+    resp_amt = _deliver(
+        "evt_amt_attack",
+        "invoice.paid",
+        {
+            "invoice_id": "inv_live_1",
+            "project_id": "prj_ev1",
+            "status": "paid",
+            "is_test": False,
+            "order": {"external_id": "ev1-ORD1-P-1", "amount": "0.01", "currency": "USD"},
+        },
+    )
+    assert resp_amt.json()["action"] == "binding_mismatch"
+    assert pay_live.confirm_calls == 0
+
+    # C3: Currency mismatch blocked!
+    resp_curr = _deliver(
+        "evt_curr_attack",
+        "invoice.paid",
+        {
+            "invoice_id": "inv_live_1",
+            "project_id": "prj_ev1",
+            "status": "paid",
+            "is_test": False,
+            "order": {"external_id": "ev1-ORD1-P-1", "amount": "25.00", "currency": "EUR"},
+        },
+    )
+    assert resp_curr.json()["action"] == "binding_mismatch"
+    assert pay_live.confirm_calls == 0
+
+    # C3: Conflicting external_order_id for stored invoice_id blocked (and never matched)!
+    resp_conf = _deliver(
+        "evt_ext_conflict",
+        "invoice.paid",
+        {
+            "invoice_id": "inv_live_1",
+            "project_id": "prj_ev1",
+            "status": "paid",
+            "is_test": False,
+            "order": {"external_id": "OTHER-ORDER", "amount": "25.00", "currency": "USD"},
+        },
+    )
+    assert resp_conf.json()["action"] in ("payment_not_found", "binding_mismatch")
+    assert pay_live.confirm_calls == 0
+
+    # C3: Status inconsistent with event_type blocked!
+    resp_stat = _deliver(
+        "evt_stat_conflict",
+        "invoice.paid",
+        {"invoice_id": "inv_live_1", "status": "expired", "is_test": False},
+    )
+    assert resp_stat.json()["action"] == "binding_mismatch"
+    assert pay_live.confirm_calls == 0
+
+    # Valid Live invoice.paid confirms cleanly!
+    resp_ok = _deliver(
+        "evt_live_paid_1",
+        "invoice.paid",
+        {
+            "invoice_id": "inv_live_1",
+            "project_id": "prj_ev1",
+            "status": "paid",
+            "is_test": False,
+            "order": {"external_id": "ev1-ORD1-P-1", "amount": "25.00", "currency": "USD"},
+        },
+    )
+    assert resp_ok.status_code == 200
+    assert resp_ok.json() == {"received": True, "duplicate": False, "action": "payment_confirmed"}
+    assert pay_live.state == OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+    assert "evt_live_paid_1" in pay_live.info_data["processed_event_ids"]
+
+    # H9: Multi-worker DB-level idempotency via processed_event_ids even on a brand-new EventDeduplicator!
+    fresh_worker_view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=EventDeduplicator())
+    resp_multi_worker = _deliver(
+        "evt_live_paid_1",
+        "invoice.paid",
+        {"invoice_id": "inv_live_1", "project_id": "prj_ev1", "status": "paid", "is_test": False},
+        view_fn=fresh_worker_view,
+    )
+    assert resp_multi_worker.json() == {"received": True, "duplicate": True, "action": "duplicate_event"}
+    assert pay_live.confirm_calls == 1
+
+    # H8: Late expired/cancelled/underpaid on CONFIRMED payment NEVER overwrites info["status"]!
+    for late_evt, late_status in (
+        ("invoice.expired", "expired"),
+        ("invoice.cancelled", "cancelled"),
+        ("invoice.underpaid", "underpaid"),
+    ):
+        resp_late = _deliver(
+            f"evt_late_{late_status}",
+            late_evt,
+            {"invoice_id": "inv_live_1", "status": late_status, "is_test": False},
+        )
+        assert resp_late.json()["action"] == "ignored_terminal_payment"
+        assert pay_live.state == OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+        assert pay_live.info_data["status"] == "paid"
+
+    # H2: Canonical invoice.paid_over, invoice.underpaid, invoice.expired, invoice.cancelled, invoice.paid_late.
+    assert _deliver("evt_over_1", "invoice.paid_over", {"invoice_id": "inv_over_1", "status": "paid_over", "is_test": False}).json()["action"] == "payment_confirmed"
+    assert pay_over.state == OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+
+    assert _deliver("evt_under_1", "invoice.underpaid", {"invoice_id": "inv_under_1", "status": "underpaid", "is_test": False}).json()["action"] == "payment_underpaid"
+    assert pay_under.state == OrderPaymentStates.PAYMENT_STATE_FAILED
+    assert pay_under.info_data["status"] == "underpaid"
+
+    assert _deliver("evt_exp_1", "invoice.expired", {"invoice_id": "inv_exp_1", "status": "expired", "is_test": False}).json()["action"] == "payment_expired"
+    assert pay_exp.state == OrderPaymentStates.PAYMENT_STATE_FAILED
+
+    # H2 & R2-L1: invoice.paid_late prefers positive non-bool data.paid_late_at over occurred_at without mutating payment.state!
+    resp_late_fact = _deliver(
+        "evt_paid_late_1",
+        "invoice.paid_late",
+        {"invoice_id": "inv_exp_1", "paid_late_at": 1700000777, "is_test": False},
+    )
+    assert resp_late_fact.json()["action"] == "payment_paid_late_recorded"
+    assert pay_exp.state == OrderPaymentStates.PAYMENT_STATE_FAILED
+    assert pay_exp.info_data["paid_late_at"] == 1700000777
+    assert len(pay_exp.order.logged_actions) == 1
+
+    # Fallback to occurred_at when data.paid_late_at is absent or non-positive/bool.
+    resp_late_fallback = _deliver(
+        "evt_paid_late_2",
+        "invoice.paid_late",
+        {"invoice_id": "inv_exp_1", "paid_late_at": True, "is_test": False},
+    )
+    assert resp_late_fallback.json()["action"] == "payment_paid_late_recorded"
+    assert pay_exp.info_data["paid_late_at"] == now
+
+    assert _deliver("evt_canc_1", "invoice.cancelled", {"invoice_id": "inv_canc_1", "status": "cancelled", "is_test": False}).json()["action"] == "payment_canceled"
+    assert pay_canc.state == OrderPaymentStates.PAYMENT_STATE_CANCELED
+
+    # H2: Non-canonical "invoice.canceled" and "refund.completed" do NOT trigger state changes.
+    pay_extra = _MockOrderPayment(order=order1, amount=Decimal("10.00"), state=OrderPaymentStates.PAYMENT_STATE_PENDING, info_data={"invoice_id": "inv_noncanon"})
+    event.paymos_payments.append(pay_extra)
+    assert _deliver("evt_nc_1", "invoice.canceled", {"invoice_id": "inv_noncanon"}).json()["action"] == "acknowledged"
+    assert pay_extra.state == OrderPaymentStates.PAYMENT_STATE_PENDING
+
+    # H2 & L3: Canonical refund webhooks (withdrawal.completed, withdrawal.completion_rewound, empty invoice_id not refund).
+    assert _deliver(
+        "evt_wdr_nonref",
+        "withdrawal.completed",
+        {"withdrawal_id": "wdr_ref_1", "invoice_id": "   ", "status": "completed", "is_test": False},
+    ).json()["action"] == "acknowledged"
+    assert refund_wdr.state == OrderRefundStates.REFUND_STATE_TRANSIT
+
+    assert _deliver(
+        "evt_wdr_ref_done",
+        "withdrawal.completed",
+        {"withdrawal_id": "wdr_ref_1", "invoice_id": "inv_live_1", "type": "refund", "status": "completed", "is_test": False},
+    ).json()["action"] == "refund_completed"
+    assert refund_wdr.state == OrderRefundStates.REFUND_STATE_DONE
+
+    # H8: Late withdrawal.failed on DONE refund does NOT overwrite info["status"]!
+    assert _deliver(
+        "evt_wdr_late_fail",
+        "withdrawal.failed",
+        {"withdrawal_id": "wdr_ref_1", "invoice_id": "inv_live_1", "type": "refund", "status": "failed", "is_test": False},
+    ).json()["action"] == "ignored_terminal_refund"
+    assert refund_wdr.info_data["status"] == "completed"
+
+    # H2: withdrawal.completion_rewound records signed/rewound without marking done.
+    assert _deliver(
+        "evt_wdr_rewound",
+        "withdrawal.completion_rewound",
+        {"withdrawal_id": "wdr_ref_2", "invoice_id": "inv_over_1", "type": "refund", "status": "signed", "is_test": False},
+    ).json()["action"] == "refund_completion_rewound"
+    assert refund_rewound.state == OrderRefundStates.REFUND_STATE_TRANSIT
+    assert refund_rewound.info_data["status"] == "signed"
+    assert refund_rewound.info_data["completion_rewound"] is True
+
+    # H9: QuotaExceededException caught cleanly without 500!
+    resp_quota = _deliver(
+        "evt_quota_1",
+        "invoice.paid",
+        {"invoice_id": "inv_quota_1", "project_id": "prj_ev1", "status": "paid", "is_test": False},
+    )
+    assert resp_quota.status_code == 200
+    assert resp_quota.json()["action"] == "quota_exceeded"
+    assert pay_quota.info_data["quota_exceeded"] is True
+
+    # H9: payment_not_found unmarks dedup so retry after DB commit succeeds!
+    resp_race1 = _deliver(
+        "evt_race_1",
+        "invoice.paid",
+        {"invoice_id": "inv_late_commit", "project_id": "prj_ev1", "status": "paid", "is_test": False},
+    )
+    assert resp_race1.json()["action"] == "payment_not_found"
+
+    late_committed = _MockOrderPayment(
+        order=order1,
+        amount=Decimal("15.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_late_commit", "currency": "USD", "is_test": False},
+    )
+    event.paymos_payments.append(late_committed)
+    resp_race2 = _deliver(
+        "evt_race_1",
+        "invoice.paid",
+        {"invoice_id": "inv_late_commit", "project_id": "prj_ev1", "status": "paid", "is_test": False},
+    )
+    assert resp_race2.json()["action"] == "payment_confirmed"
+    assert late_committed.state == OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+
+    # H9: Event-scoped dedup allows same event_id across two distinct events independently.
+    event2 = _MockEvent(
+        slug="ev2",
+        pk=20,
+        currency="USD",
+        settings={
+            "payment_paymos_project_id": "prj_ev2",
+            "payment_paymos_webhook_secret": primary_secret,
+            "payment_paymos_previous_webhook_secret": previous_secret,
+        },
+    )
+    pay_ev2 = _MockOrderPayment(
+        order=_MockOrder(code="E2", event=event2),
+        amount=Decimal("20.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_ev2_1", "currency": "USD", "is_test": False},
+    )
+    event2.paymos_payments.append(pay_ev2)
+    resp_ev2 = _deliver(
+        "evt_live_paid_1",  # Same event_id as event 1, different event scope + rotated previous_secret!
+        "invoice.paid",
+        {"invoice_id": "inv_ev2_1", "project_id": "prj_ev2", "status": "paid", "is_test": False},
+        secret=previous_secret,
+        target_event=event2,
+    )
+    assert resp_ev2.json()["action"] == "payment_confirmed"
+    assert pay_ev2.state == OrderPaymentStates.PAYMENT_STATE_CONFIRMED
