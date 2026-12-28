@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/pretix-paymos",
-  "source_commit": "75943c174aa8ab00ffe52691b4c870cc0a5a8f21",
-  "version": "1.0.1"
+  "source_commit": "75ca296525cd41ec0b0097c6e85db9da4cf34b3a",
+  "version": "1.0.2"
 }

@@ -6,6 +6,7 @@ import http.server
 import importlib.metadata
 import io
 import json
+import re
 import socketserver
 import subprocess
 import sys
@@ -243,7 +244,8 @@ def test_c2_plugin_metadata_signals_urls_and_entry_point() -> None:
     assert PretixPluginMeta.name == "Paymos Crypto Payments"
     assert PretixPluginMeta.author == "Paymos Labs"
     assert PretixPluginMeta.visible is True
-    assert PretixPluginMeta.version == "1.0.0"
+    assert PretixPluginMeta.version == pretix_paymos.__version__
+    assert re.fullmatch(r"\d+\.\d+\.\d+", PretixPluginMeta.version)
     assert PretixPluginMeta.category == "PAYMENT"
     assert PretixPluginMeta.compatibility == "pretix>=2024.1.0"
 
@@ -262,6 +264,7 @@ def test_c2_plugin_metadata_signals_urls_and_entry_point() -> None:
     assert "from pretix.base.views.redirect import safelink" in payment_src
 
     pyproject = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == PretixPluginMeta.version
     assert pyproject["project"]["entry-points"]["pretix.plugin"] == {
         "pretix_paymos": "pretix_paymos:PretixPluginMeta"
     }
