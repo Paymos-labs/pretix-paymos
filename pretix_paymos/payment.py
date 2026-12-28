@@ -602,6 +602,16 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         except ValueError as exc:
             raise ValidationError(sanitize_for_display(str(exc), (clean_key, api_secret))) from exc
 
+        event_testmode = bool(getattr(self.event, "testmode", False))
+        if event_testmode and key_meta.environment == KeyEnvironment.LIVE:
+            raise ValidationError(
+                "Live Paymos API keys (pk_live_*) cannot be configured when event test mode is enabled."
+            )
+        if not event_testmode and key_meta.environment == KeyEnvironment.SANDBOX:
+            raise ValidationError(
+                "Sandbox Paymos API keys (pk_test_*) cannot be configured when event test mode is disabled."
+            )
+
         try:
             validate_webhook_secret(webhook_secret)
         except ValueError as exc:
@@ -671,6 +681,19 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
             )
         return None
 
+    def _key_matches_testmode(self, key_env: KeyEnvironment, *, order: Any = None) -> bool:
+        event_testmode = bool(getattr(self.event, "testmode", False))
+        expected_event_env = KeyEnvironment.SANDBOX if event_testmode else KeyEnvironment.LIVE
+        if key_env != expected_event_env:
+            return False
+        if order is not None:
+            order_testmode = getattr(order, "testmode", None)
+            if isinstance(order_testmode, bool):
+                expected_order_env = KeyEnvironment.SANDBOX if order_testmode else KeyEnvironment.LIVE
+                if key_env != expected_order_env:
+                    return False
+        return True
+
     def is_allowed(self, request: Any, total: Decimal | None = None) -> bool:
         if not super().is_allowed(request, total=total):
             return False
@@ -685,7 +708,7 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         meta = self._validated_key_metadata_or_none()
         if meta is None:
             return False
-        if bool(getattr(self.event, "testmode", False)) and meta.environment == KeyEnvironment.LIVE:
+        if not self._key_matches_testmode(meta.environment):
             return False
         return True
 
@@ -697,10 +720,7 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         meta = self._validated_key_metadata_or_none()
         if meta is None:
             return False
-        is_testmode = bool(getattr(self.event, "testmode", False)) or bool(
-            getattr(order, "testmode", False)
-        )
-        if is_testmode and meta.environment == KeyEnvironment.LIVE:
+        if not self._key_matches_testmode(meta.environment, order=order):
             return False
         pending_sum = getattr(order, "pending_sum", None)
         if pending_sum is not None:
@@ -885,12 +905,15 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         client = self.build_client()
 
         order = getattr(payment, "order", None)
-        is_testmode = bool(getattr(self.event, "testmode", False)) or bool(
-            getattr(order, "testmode", False)
-        )
-        if is_testmode and client.key_metadata.environment == KeyEnvironment.LIVE:
+        event_testmode = bool(getattr(self.event, "testmode", False))
+        order_testmode = getattr(order, "testmode", None)
+        if (event_testmode or order_testmode is True) and client.key_metadata.environment == KeyEnvironment.LIVE:
             raise PaymentException(
                 "Live Paymos API keys (pk_live_*) cannot be used for test-mode events or orders."
+            )
+        if (not event_testmode or order_testmode is False) and client.key_metadata.environment == KeyEnvironment.SANDBOX:
+            raise PaymentException(
+                "Sandbox Paymos API keys (pk_test_*) cannot be used for live (non-test-mode) events or orders."
             )
 
         raw_currency = getattr(self.event, "currency", None)
@@ -959,6 +982,14 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         except ValueError as exc:
             raise PaymentException("Paymos returned a malformed invoice identifier.") from exc
 
+        expected_is_test = client.key_metadata.environment == KeyEnvironment.SANDBOX
+        if "is_test" in invoice:
+            raw_inv_is_test = invoice["is_test"]
+            if not isinstance(raw_inv_is_test, bool) or raw_inv_is_test != expected_is_test:
+                raise PaymentException(
+                    "Paymos returned an invoice whose environment does not match the configured API key."
+                )
+
         info = _get_info_dict(payment)
         info.update(
             {
@@ -968,9 +999,7 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
                 "external_order_id": external_order_id,
                 "amount": formatted_amount,
                 "currency": currency,
-                "is_test": bool(
-                    invoice.get("is_test", client.key_metadata.environment == KeyEnvironment.SANDBOX)
-                ),
+                "is_test": expected_is_test,
             }
         )
         if network is not None:

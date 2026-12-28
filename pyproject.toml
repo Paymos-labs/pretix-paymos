@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pretix-paymos"
-version = "1.0.0"
+version = "1.0.1"
 description = "Paymos crypto payment provider plugin for pretix (USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks)"
 readme = "README.md"
 license = {text = "MIT"}

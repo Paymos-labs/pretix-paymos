@@ -469,6 +469,7 @@ def test_h8_payment_cancel_and_refund_state_transitions() -> None:
         event = _MockEvent(
             slug="pycon2026",
             currency="USD",
+            testmode=True,
             settings={
                 "payment_paymos_project_id": "prj_pretix_1",
                 "payment_paymos_api_key": "pk_test_pretix",
@@ -483,6 +484,7 @@ def test_h8_payment_cancel_and_refund_state_transitions() -> None:
             code="AB12C",
             email="buyer@example.com",
             event=event,
+            testmode=True,
             positions=[_MockPosition(item=_MockItem("Standard Ticket"), price=Decimal("99.00"))],
         )
         payment = _MockOrderPayment(order=order, amount=Decimal("99.00"), local_id=1)
@@ -909,3 +911,175 @@ def test_c3_c4_h2_h8_h9_m2_l3_webhook_hardening_and_canonical_lifecycle() -> Non
     )
     assert resp_ev2.json()["action"] == "payment_confirmed"
     assert pay_ev2.state == OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+
+
+def test_env_isolation_rejects_mismatched_keys_and_missing_or_nonbool_is_test() -> None:
+    live_key = _synth_live_key("envlive")
+    live_secret = _synth_live_secret("envlive")
+    secret = "whsec_env_isolation_pretix"
+    now = 1700000000
+
+    # 1. Sandbox pk_test_* key MUST be forbidden when event.testmode=False
+    sandbox_in_live_event = _MockEvent(
+        slug="prod2026",
+        currency="USD",
+        testmode=False,
+        settings={
+            "payment_paymos_project_id": "prj_prod",
+            "payment_paymos_api_key": "pk_test_wrong_live",
+            "payment_paymos_api_secret": "sk_test_wrong_live",
+            "payment_paymos_webhook_secret": secret,
+        },
+    )
+    sb_in_live_provider = PaymosPaymentProvider(sandbox_in_live_event)
+    assert sb_in_live_provider.is_allowed(None, total=Decimal("50.00")) is False
+    assert sb_in_live_provider.order_change_allowed(_MockOrder(code="P1", testmode=False, pending_sum=Decimal("50.00"))) is False
+    with pytest.raises(ValidationError, match="Sandbox Paymos API keys"):
+        sb_in_live_provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_prod",
+                "payment_paymos_api_key": "pk_test_wrong_live",
+                "payment_paymos_api_secret": "sk_test_wrong_live",
+                "payment_paymos_webhook_secret": secret,
+            }
+        )
+    with pytest.raises(PaymentException, match="Sandbox Paymos API keys"):
+        sb_in_live_provider.execute_payment(
+            None,
+            _MockOrderPayment(order=_MockOrder(code="P1", testmode=False), amount=Decimal("50.00")),
+        )
+
+    # 2. Live pk_live_* key MUST be forbidden in settings_form_clean when event.testmode=True
+    live_in_test_event = _MockEvent(
+        slug="test2026",
+        currency="USD",
+        testmode=True,
+        settings={
+            "payment_paymos_project_id": "prj_test",
+            "payment_paymos_api_key": live_key,
+            "payment_paymos_api_secret": live_secret,
+            "payment_paymos_webhook_secret": secret,
+        },
+    )
+    live_in_test_provider = PaymosPaymentProvider(live_in_test_event)
+    with pytest.raises(ValidationError, match="Live Paymos API keys"):
+        live_in_test_provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_test",
+                "payment_paymos_api_key": live_key,
+                "payment_paymos_api_secret": live_secret,
+                "payment_paymos_webhook_secret": secret,
+            }
+        )
+
+    # 3. Live pk_live_* key is accepted when event.testmode=False
+    live_event = _MockEvent(
+        slug="live2026",
+        pk=42,
+        currency="USD",
+        testmode=False,
+        settings={
+            "payment_paymos_project_id": "prj_live_42",
+            "payment_paymos_api_key": live_key,
+            "payment_paymos_api_secret": live_secret,
+            "payment_paymos_webhook_secret": secret,
+        },
+    )
+    live_provider = PaymosPaymentProvider(live_event)
+    assert live_provider.is_allowed(None, total=Decimal("50.00")) is True
+    live_provider.settings_form_clean(
+        {
+            "payment_paymos_project_id": "prj_live_42",
+            "payment_paymos_api_key": live_key,
+            "payment_paymos_api_secret": live_secret,
+            "payment_paymos_webhook_secret": secret,
+        }
+    )
+
+    # 4. Webhook missing, None, int, or string data["is_test"] MUST fail closed with HTTP 400 and NEVER call payment.confirm()
+    order_live = _MockOrder(code="LIVE1", event=live_event, testmode=False)
+    pay_live = _MockOrderPayment(
+        order=order_live,
+        amount=Decimal("50.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_live_42", "currency": "USD", "is_test": False},
+    )
+    refund_live = _MockOrderRefund(
+        order=order_live,
+        payment=pay_live,
+        amount=Decimal("50.00"),
+        state=OrderRefundStates.REFUND_STATE_TRANSIT,
+        info_data={"withdrawal_id": "wdr_live_42", "invoice_id": "inv_live_42", "is_test": False},
+    )
+    # Historical pending sandbox payment left over after switching event from testmode=True to testmode=False
+    pay_stale_sandbox = _MockOrderPayment(
+        order=_MockOrder(code="SBX1", event=live_event, testmode=True),
+        amount=Decimal("50.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+        info_data={"invoice_id": "inv_sb_stale_42", "currency": "USD", "is_test": True},
+    )
+    live_event.paymos_payments = [pay_live, pay_stale_sandbox]
+    live_event.paymos_refunds = [refund_live]
+
+    view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=EventDeduplicator())
+
+    def _post(event_id: str, event_type: str, data: dict[str, Any]) -> Any:
+        raw = json.dumps(
+            {
+                "event_id": event_id,
+                "event_type": event_type,
+                "version": 1,
+                "occurred_at": now,
+                "data": data,
+            }
+        ).encode("utf-8")
+        sig = build_webhook_signature_header(secret, now, raw)
+        return view(
+            _MockHttpRequest(
+                method="POST",
+                body=raw,
+                headers={"X-Webhook-Signature": sig},
+                event=live_event,
+            )
+        )
+
+    bad_is_test_cases: list[tuple[str, dict[str, Any]]] = [
+        ("missing", {"invoice_id": "inv_live_42", "project_id": "prj_live_42", "status": "paid"}),
+        ("none", {"invoice_id": "inv_live_42", "project_id": "prj_live_42", "status": "paid", "is_test": None}),
+        ("int_0", {"invoice_id": "inv_live_42", "project_id": "prj_live_42", "status": "paid", "is_test": 0}),
+        ("int_1", {"invoice_id": "inv_live_42", "project_id": "prj_live_42", "status": "paid", "is_test": 1}),
+        ("str_false", {"invoice_id": "inv_live_42", "project_id": "prj_live_42", "status": "paid", "is_test": "false"}),
+        ("str_true", {"invoice_id": "inv_live_42", "project_id": "prj_live_42", "status": "paid", "is_test": "true"}),
+    ]
+    for idx, (label, payload_data) in enumerate(bad_is_test_cases):
+        resp = _post(f"evt_bad_istest_{idx}_{label}", "invoice.paid", payload_data)
+        assert resp.status_code == 400, f"Expected 400 for {label}, got {resp.status_code}"
+        assert resp.json()["code"] == "invalid_payload"
+        assert pay_live.confirm_calls == 0
+        assert pay_live.state == OrderPaymentStates.PAYMENT_STATE_PENDING
+
+    # Refund withdrawal.completed with missing/None is_test also fails closed with HTTP 400
+    resp_ref_missing = _post(
+        "evt_ref_missing_istest",
+        "withdrawal.completed",
+        {"withdrawal_id": "wdr_live_42", "invoice_id": "inv_live_42", "type": "refund", "status": "completed"},
+    )
+    assert resp_ref_missing.status_code == 400
+    assert resp_ref_missing.json()["code"] == "invalid_payload"
+    assert refund_live.done_calls == 0
+
+    # 5. Inconsistent expected_test_flags (stale sandbox payment on live event) blocks BOTH is_test=True and is_test=False!
+    for idx, flag in enumerate((True, False)):
+        resp_stale = _post(
+            f"evt_stale_sb_{idx}",
+            "invoice.paid",
+            {
+                "invoice_id": "inv_sb_stale_42",
+                "project_id": "prj_live_42",
+                "status": "paid",
+                "is_test": flag,
+            },
+        )
+        assert resp_stale.json()["action"] == "binding_mismatch"
+        assert pay_stale_sandbox.confirm_calls == 0
+        assert pay_stale_sandbox.state == OrderPaymentStates.PAYMENT_STATE_PENDING

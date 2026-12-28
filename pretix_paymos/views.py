@@ -437,6 +437,10 @@ def _configured_env_is_test(event: Any) -> bool | None:
     return meta.environment == KeyEnvironment.SANDBOX
 
 
+def _has_strict_bool_is_test(data: Mapping[str, Any]) -> bool:
+    return "is_test" in data and isinstance(data["is_test"], bool)
+
+
 def _verify_common_bindings(
     obj: Any,
     event_type: str,
@@ -470,10 +474,18 @@ def _verify_common_bindings(
         if not isinstance(raw_status, str) or raw_status not in expected_statuses:
             return "status_mismatch"
 
-    # Verify Live vs Sandbox (is_test) against stored info, configured API key, and order/event testmode.
+    # Fail closed unless data["is_test"] is an explicit boolean (never accept missing/None/int/str).
+    if not _has_strict_bool_is_test(data):
+        return "invalid_is_test"
+    webhook_is_test: bool = data["is_test"]
+
+    # Verify internal consistency across ALL expected_test_flags (stored info, configured API key,
+    # order.testmode, and event.testmode) AND strict match with webhook data["is_test"].
     info = _get_info_dict(obj)
     expected_test_flags: list[bool] = []
-    if isinstance(info.get("is_test"), bool):
+    if "is_test" in info and info["is_test"] is not None:
+        if not isinstance(info["is_test"], bool):
+            return "invalid_is_test"
         expected_test_flags.append(info["is_test"])
     cfg_is_test = _configured_env_is_test(pretix_event)
     if cfg_is_test is not None:
@@ -481,16 +493,15 @@ def _verify_common_bindings(
     order_testmode = getattr(order, "testmode", None)
     if isinstance(order_testmode, bool):
         expected_test_flags.append(order_testmode)
-    if bool(getattr(pretix_event, "testmode", False)):
-        expected_test_flags.append(True)
+    if pretix_event is not None:
+        event_testmode = getattr(pretix_event, "testmode", None)
+        if isinstance(event_testmode, bool):
+            expected_test_flags.append(event_testmode)
 
-    if "is_test" in data and data["is_test"] is not None:
-        webhook_is_test = data["is_test"]
-        if not isinstance(webhook_is_test, bool):
-            return "invalid_is_test"
-        for expected in expected_test_flags:
-            if webhook_is_test != expected:
-                return "environment_mismatch"
+    if not expected_test_flags or len(set(expected_test_flags)) != 1:
+        return "environment_mismatch"
+    if webhook_is_test != expected_test_flags[0]:
+        return "environment_mismatch"
 
     return None
 
@@ -641,6 +652,17 @@ def process_webhook_event(
 
     with _atomic_context():
         if event_type in ("invoice.paid", "invoice.paid_over"):
+            if not _has_strict_bool_is_test(data):
+                logger.warning(
+                    "Paymos webhook rejected due to invalid_is_test for event_type=%s",
+                    sanitize_for_display(event_type),
+                )
+                return {
+                    "handled": False,
+                    "action": "invalid_payload",
+                    "reason": "invalid_is_test",
+                    "event_type": event_type,
+                }
             invoice_id, ext_id = _extract_invoice_identifiers(data)
             payment = find_payment(pretix_event, invoice_id, ext_id)
             if payment is None:
@@ -659,7 +681,12 @@ def process_webhook_event(
                     mismatch,
                     sanitize_for_display(event_type),
                 )
-                return {"handled": False, "action": "binding_mismatch", "event_type": event_type}
+                return {
+                    "handled": False,
+                    "action": "binding_mismatch",
+                    "reason": mismatch,
+                    "event_type": event_type,
+                }
 
             info = _get_info_dict(payment)
             if _has_processed_event(info, event_id):
@@ -710,6 +737,14 @@ def process_webhook_event(
             return {"handled": True, "action": "payment_confirmed", "event_type": event_type}
 
         if event_type in ("invoice.expired", "invoice.underpaid"):
+            if not _has_strict_bool_is_test(data):
+                logger.warning("Paymos webhook rejected due to invalid_is_test for %s", event_type)
+                return {
+                    "handled": False,
+                    "action": "invalid_payload",
+                    "reason": "invalid_is_test",
+                    "event_type": event_type,
+                }
             invoice_id, ext_id = _extract_invoice_identifiers(data)
             payment = find_payment(pretix_event, invoice_id, ext_id)
             if payment is None:
@@ -718,7 +753,12 @@ def process_webhook_event(
             mismatch = _verify_payment_bindings(payment, event_type, data, pretix_event)
             if mismatch is not None:
                 logger.warning("Paymos webhook rejected due to %s for %s", mismatch, event_type)
-                return {"handled": False, "action": "binding_mismatch", "event_type": event_type}
+                return {
+                    "handled": False,
+                    "action": "binding_mismatch",
+                    "reason": mismatch,
+                    "event_type": event_type,
+                }
 
             info = _get_info_dict(payment)
             if _has_processed_event(info, event_id):
@@ -748,6 +788,14 @@ def process_webhook_event(
             return {"handled": True, "action": action_name, "event_type": event_type}
 
         if event_type == "invoice.cancelled":
+            if not _has_strict_bool_is_test(data):
+                logger.warning("Paymos webhook rejected due to invalid_is_test for invoice.cancelled")
+                return {
+                    "handled": False,
+                    "action": "invalid_payload",
+                    "reason": "invalid_is_test",
+                    "event_type": event_type,
+                }
             invoice_id, ext_id = _extract_invoice_identifiers(data)
             payment = find_payment(pretix_event, invoice_id, ext_id)
             if payment is None:
@@ -756,7 +804,12 @@ def process_webhook_event(
             mismatch = _verify_payment_bindings(payment, event_type, data, pretix_event)
             if mismatch is not None:
                 logger.warning("Paymos webhook rejected due to %s for invoice.cancelled", mismatch)
-                return {"handled": False, "action": "binding_mismatch", "event_type": event_type}
+                return {
+                    "handled": False,
+                    "action": "binding_mismatch",
+                    "reason": mismatch,
+                    "event_type": event_type,
+                }
 
             info = _get_info_dict(payment)
             if _has_processed_event(info, event_id):
@@ -777,6 +830,14 @@ def process_webhook_event(
             return {"handled": True, "action": "payment_canceled", "event_type": event_type}
 
         if event_type == "invoice.paid_late":
+            if not _has_strict_bool_is_test(data):
+                logger.warning("Paymos webhook rejected due to invalid_is_test for invoice.paid_late")
+                return {
+                    "handled": False,
+                    "action": "invalid_payload",
+                    "reason": "invalid_is_test",
+                    "event_type": event_type,
+                }
             invoice_id, ext_id = _extract_invoice_identifiers(data)
             payment = find_payment(pretix_event, invoice_id, ext_id)
             if payment is None:
@@ -785,7 +846,12 @@ def process_webhook_event(
             mismatch = _verify_payment_bindings(payment, event_type, data, pretix_event)
             if mismatch is not None:
                 logger.warning("Paymos webhook rejected due to %s for invoice.paid_late", mismatch)
-                return {"handled": False, "action": "binding_mismatch", "event_type": event_type}
+                return {
+                    "handled": False,
+                    "action": "binding_mismatch",
+                    "reason": mismatch,
+                    "event_type": event_type,
+                }
 
             info = _get_info_dict(payment)
             if _has_processed_event(info, event_id):
@@ -816,6 +882,14 @@ def process_webhook_event(
             return {"handled": True, "action": "payment_paid_late_recorded", "event_type": event_type}
 
         if event_type == "withdrawal.completed" and _is_refund_withdrawal_event(data):
+            if not _has_strict_bool_is_test(data):
+                logger.warning("Paymos webhook rejected due to invalid_is_test for withdrawal.completed")
+                return {
+                    "handled": False,
+                    "action": "invalid_payload",
+                    "reason": "invalid_is_test",
+                    "event_type": event_type,
+                }
             raw_wdr = data.get("withdrawal_id")
             withdrawal_id = raw_wdr.strip() if isinstance(raw_wdr, str) and raw_wdr.strip() else None
             raw_inv = data.get("invoice_id")
@@ -830,7 +904,12 @@ def process_webhook_event(
             mismatch = _verify_refund_bindings(refund, event_type, data, pretix_event)
             if mismatch is not None:
                 logger.warning("Paymos webhook rejected due to %s for withdrawal.completed", mismatch)
-                return {"handled": False, "action": "binding_mismatch", "event_type": event_type}
+                return {
+                    "handled": False,
+                    "action": "binding_mismatch",
+                    "reason": mismatch,
+                    "event_type": event_type,
+                }
 
             info = _get_info_dict(refund)
             if _has_processed_event(info, event_id):
@@ -858,6 +937,14 @@ def process_webhook_event(
             return {"handled": True, "action": "refund_completed", "event_type": event_type}
 
         if event_type in ("withdrawal.failed", "withdrawal.cancelled") and _is_refund_withdrawal_event(data):
+            if not _has_strict_bool_is_test(data):
+                logger.warning("Paymos webhook rejected due to invalid_is_test for %s", event_type)
+                return {
+                    "handled": False,
+                    "action": "invalid_payload",
+                    "reason": "invalid_is_test",
+                    "event_type": event_type,
+                }
             raw_wdr = data.get("withdrawal_id")
             withdrawal_id = raw_wdr.strip() if isinstance(raw_wdr, str) and raw_wdr.strip() else None
             raw_inv = data.get("invoice_id")
@@ -872,7 +959,12 @@ def process_webhook_event(
             mismatch = _verify_refund_bindings(refund, event_type, data, pretix_event)
             if mismatch is not None:
                 logger.warning("Paymos webhook rejected due to %s for %s", mismatch, event_type)
-                return {"handled": False, "action": "binding_mismatch", "event_type": event_type}
+                return {
+                    "handled": False,
+                    "action": "binding_mismatch",
+                    "reason": mismatch,
+                    "event_type": event_type,
+                }
 
             info = _get_info_dict(refund)
             if _has_processed_event(info, event_id):
@@ -895,6 +987,16 @@ def process_webhook_event(
             return {"handled": True, "action": f"refund_{target_status}", "event_type": event_type}
 
         if event_type == "withdrawal.completion_rewound" and _is_refund_withdrawal_event(data):
+            if not _has_strict_bool_is_test(data):
+                logger.warning(
+                    "Paymos webhook rejected due to invalid_is_test for withdrawal.completion_rewound"
+                )
+                return {
+                    "handled": False,
+                    "action": "invalid_payload",
+                    "reason": "invalid_is_test",
+                    "event_type": event_type,
+                }
             raw_wdr = data.get("withdrawal_id")
             withdrawal_id = raw_wdr.strip() if isinstance(raw_wdr, str) and raw_wdr.strip() else None
             raw_inv = data.get("invoice_id")
@@ -911,7 +1013,12 @@ def process_webhook_event(
                 logger.warning(
                     "Paymos webhook rejected due to %s for withdrawal.completion_rewound", mismatch
                 )
-                return {"handled": False, "action": "binding_mismatch", "event_type": event_type}
+                return {
+                    "handled": False,
+                    "action": "binding_mismatch",
+                    "reason": mismatch,
+                    "event_type": event_type,
+                }
 
             info = _get_info_dict(refund)
             if _has_processed_event(info, event_id):
@@ -1151,6 +1258,14 @@ class PaymosWebhookView(_BaseView):
                 500,
                 "webhook_handler_error",
                 "Webhook processing failed.",
+            )
+
+        if outcome.get("handled") is False and outcome.get("reason") == "invalid_is_test":
+            dedup.unmark(scoped_key)
+            return _problem_response(
+                400,
+                "invalid_payload",
+                "Webhook data.is_test must be an explicit boolean.",
             )
 
         # Unmark transient not_found outcomes so Paymos webhook retries succeed after DB commit.
