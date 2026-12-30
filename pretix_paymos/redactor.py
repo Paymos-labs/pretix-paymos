@@ -35,6 +35,7 @@ __all__ = (
     "KeyMetadata",
     "KeyRole",
     "classify_api_key",
+    "classify_webhook_secret_environment",
     "contains_anchored_secret_prefix",
     "contains_control_char",
     "contains_lone_surrogate",
@@ -440,8 +441,23 @@ def validate_credential_pair(api_key: str, api_secret: str) -> KeyMetadata:
     return meta
 
 
-def validate_webhook_secret(secret: str) -> str:
-    """Validate a Paymos webhook signing secret (``whsec_<printable-ascii>``)."""
+def classify_webhook_secret_environment(secret: str) -> KeyEnvironment | None:
+    """Return explicit environment for ``whsec_live_*``/``whsec_test_*`` secrets, or ``None`` for generic ``whsec_*``."""
+    if not isinstance(secret, str):
+        return None
+    if secret.startswith("whsec_live_"):
+        return KeyEnvironment.LIVE
+    if secret.startswith("whsec_test_"):
+        return KeyEnvironment.SANDBOX
+    return None
+
+
+def validate_webhook_secret(
+    secret: str,
+    *,
+    expected_environment: KeyEnvironment | None = None,
+) -> str:
+    """Validate a Paymos webhook signing secret (``whsec_<printable-ascii>``) and optional env prefix parity."""
     if not isinstance(secret, str) or not secret:
         raise ValueError("Webhook secret is required.")
     if len(secret) > MAX_CREDENTIAL_LENGTH:
@@ -454,6 +470,12 @@ def validate_webhook_secret(secret: str) -> str:
         raise ValueError(
             "Webhook secret must match whsec_<printable-ascii> without whitespace or controls."
         )
+    if expected_environment is not None:
+        secret_env = classify_webhook_secret_environment(secret)
+        if secret_env is not None and secret_env != expected_environment:
+            raise ValueError(
+                "Webhook secret prefix (whsec_live_/whsec_test_) does not match the configured Paymos environment."
+            )
     return secret
 
 

@@ -44,7 +44,13 @@ from .catalog import (
 )
 from .payment import OrderPaymentStates, OrderRefundStates, _get_info_dict, _save_model
 from .problem_details import build_problem_details
-from .redactor import KeyEnvironment, classify_api_key, redact_secrets, sanitize_for_display
+from .redactor import (
+    KeyEnvironment,
+    classify_api_key,
+    classify_webhook_secret_environment,
+    redact_secrets,
+    sanitize_for_display,
+)
 from .webhooks import (
     MAX_WEBHOOK_JSON_DEPTH,
     EventDeduplicator,
@@ -56,6 +62,9 @@ from .webhooks import (
 )
 
 try:  # pragma: no cover - active inside real Django / pretix deployments
+    from django.conf import settings as _django_settings
+    if not _django_settings.configured:
+        raise ImportError("Django settings are not configured")
     from django.core.exceptions import RequestDataTooBig as _RequestDataTooBig
     from django.db import transaction as _django_transaction
     from django.db.models import Q as _django_Q
@@ -426,6 +435,93 @@ def _is_refund_withdrawal_event(data: Mapping[str, Any]) -> bool:
     return data.get("type") == "refund" or (isinstance(raw_inv, str) and bool(raw_inv.strip()))
 
 
+def _is_local_event_refund(
+    pretix_event: Any,
+    find_payment: Callable[[Any, str | None, str | None], Any],
+    invoice_id: str | None,
+    ext_id: str | None,
+    *,
+    mode: str | None = None,
+) -> bool:
+    """Return True iff this missing refund is a genuine local pretix OrderRefund commit race."""
+    del find_payment, invoice_id
+    if isinstance(mode, str) and mode.strip().lower() == "overpayment":
+        return False
+    slug = getattr(pretix_event, "slug", None)
+    if isinstance(slug, str):
+        clean_slug = slug.strip()
+        if clean_slug and ext_id and ext_id.startswith(f"refund-{clean_slug}-"):
+            return True
+    return False
+
+
+def _classify_missing_refund(
+    pretix_event: Any,
+    find_payment: Callable[[Any, str | None, str | None], Any],
+    invoice_id: str | None,
+    ext_id: str | None,
+    data: Mapping[str, Any],
+) -> str:
+    """Classify a missing refund as local commit race (refund_not_found), external/overpayment, or foreign."""
+    raw_mode = data.get("mode")
+    mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+    if _is_local_event_refund(pretix_event, find_payment, invoice_id, ext_id, mode=mode):
+        return "refund_not_found"
+    if mode == "overpayment" or (invoice_id and find_payment(pretix_event, invoice_id, None) is not None):
+        return "observed_external_refund"
+    return "ignored_foreign_refund"
+
+
+def _is_foreign_event_invoice(
+    pretix_event: Any,
+    data: Mapping[str, Any],
+    ext_id: str | None,
+) -> bool:
+    """Return True when an unmatched invoice event belongs to a different Paymos project or pretix event."""
+    raw_project_id = data.get("project_id")
+    configured_project = _read_event_setting(pretix_event, "project_id")
+    if (
+        isinstance(raw_project_id, str)
+        and raw_project_id.strip()
+        and isinstance(configured_project, str)
+        and configured_project.strip()
+        and raw_project_id.strip() != configured_project.strip()
+    ):
+        return True
+
+    slug = getattr(pretix_event, "slug", None)
+    if isinstance(slug, str) and slug.strip() and ext_id:
+        clean_slug = slug.strip()
+        if not (ext_id.startswith(f"{clean_slug}-") or ext_id.startswith(f"pretix-{clean_slug}-")):
+            return True
+    return False
+
+
+def _missing_payment_outcome(
+    pretix_event: Any,
+    find_payment: Callable[[Any, str | None, str | None], Any],
+    event_type: str,
+    data: Mapping[str, Any],
+    invoice_id: str | None,
+    ext_id: str | None,
+) -> dict[str, Any]:
+    """Distinguish local external_order_id conflicts, foreign invoices, and genuine local commit races."""
+    if invoice_id and ext_id and find_payment(pretix_event, invoice_id, None) is not None:
+        return {
+            "handled": False,
+            "action": "binding_mismatch",
+            "reason": "external_order_id_mismatch",
+            "event_type": event_type,
+        }
+    if _is_foreign_event_invoice(pretix_event, data, ext_id):
+        return {
+            "handled": True,
+            "action": "ignored_foreign_invoice",
+            "event_type": event_type,
+        }
+    return {"handled": False, "action": "payment_not_found", "event_type": event_type}
+
+
 def _configured_env_is_test(event: Any) -> bool | None:
     api_key = _read_event_setting(event, "api_key")
     if not isinstance(api_key, str) or not api_key.strip():
@@ -666,7 +762,9 @@ def process_webhook_event(
             invoice_id, ext_id = _extract_invoice_identifiers(data)
             payment = find_payment(pretix_event, invoice_id, ext_id)
             if payment is None:
-                return {"handled": False, "action": "payment_not_found", "event_type": event_type}
+                return _missing_payment_outcome(
+                    pretix_event, find_payment, event_type, data, invoice_id, ext_id
+                )
 
             mismatch = _verify_payment_bindings(
                 payment,
@@ -691,6 +789,23 @@ def process_webhook_event(
             info = _get_info_dict(payment)
             if _has_processed_event(info, event_id):
                 return {"handled": True, "action": "duplicate_event", "event_type": event_type}
+
+            # Check terminal non-confirmed states strictly BEFORE mutating info["status"] or confirming.
+            current_state = getattr(payment, "state", None)
+            if current_state in (
+                OrderPaymentStates.PAYMENT_STATE_FAILED,
+                OrderPaymentStates.PAYMENT_STATE_CANCELED,
+                OrderPaymentStates.PAYMENT_STATE_REFUNDED,
+            ):
+                info["settled_after_terminal"] = True
+                _record_processed_event(info, event_id)
+                payment.info_data = info
+                _save_model(payment, update_fields=["info"])
+                return {
+                    "handled": True,
+                    "action": "ignored_terminal_payment",
+                    "event_type": event_type,
+                }
 
             info["status"] = "paid_over" if event_type == "invoice.paid_over" else "paid"
             if invoice_id and not info.get("invoice_id"):
@@ -748,7 +863,9 @@ def process_webhook_event(
             invoice_id, ext_id = _extract_invoice_identifiers(data)
             payment = find_payment(pretix_event, invoice_id, ext_id)
             if payment is None:
-                return {"handled": False, "action": "payment_not_found", "event_type": event_type}
+                return _missing_payment_outcome(
+                    pretix_event, find_payment, event_type, data, invoice_id, ext_id
+                )
 
             mismatch = _verify_payment_bindings(payment, event_type, data, pretix_event)
             if mismatch is not None:
@@ -764,12 +881,17 @@ def process_webhook_event(
             if _has_processed_event(info, event_id):
                 return {"handled": True, "action": "duplicate_event", "event_type": event_type}
 
-            # Check terminal state BEFORE mutating info["status"] so late events never corrupt confirmed payments.
+            # Check terminal state BEFORE mutating info["status"] so late events never corrupt terminal payments.
             current_state = getattr(payment, "state", None)
             if current_state in (
                 OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
                 OrderPaymentStates.PAYMENT_STATE_REFUNDED,
+                OrderPaymentStates.PAYMENT_STATE_CANCELED,
+                OrderPaymentStates.PAYMENT_STATE_FAILED,
             ):
+                _record_processed_event(info, event_id)
+                payment.info_data = info
+                _save_model(payment, update_fields=["info"])
                 return {"handled": True, "action": "ignored_terminal_payment", "event_type": event_type}
 
             target_status = "underpaid" if event_type == "invoice.underpaid" else "expired"
@@ -799,7 +921,9 @@ def process_webhook_event(
             invoice_id, ext_id = _extract_invoice_identifiers(data)
             payment = find_payment(pretix_event, invoice_id, ext_id)
             if payment is None:
-                return {"handled": False, "action": "payment_not_found", "event_type": event_type}
+                return _missing_payment_outcome(
+                    pretix_event, find_payment, event_type, data, invoice_id, ext_id
+                )
 
             mismatch = _verify_payment_bindings(payment, event_type, data, pretix_event)
             if mismatch is not None:
@@ -819,7 +943,12 @@ def process_webhook_event(
             if current_state in (
                 OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
                 OrderPaymentStates.PAYMENT_STATE_REFUNDED,
+                OrderPaymentStates.PAYMENT_STATE_FAILED,
+                OrderPaymentStates.PAYMENT_STATE_CANCELED,
             ):
+                _record_processed_event(info, event_id)
+                payment.info_data = info
+                _save_model(payment, update_fields=["info"])
                 return {"handled": True, "action": "ignored_terminal_payment", "event_type": event_type}
 
             info["status"] = "cancelled"
@@ -841,7 +970,9 @@ def process_webhook_event(
             invoice_id, ext_id = _extract_invoice_identifiers(data)
             payment = find_payment(pretix_event, invoice_id, ext_id)
             if payment is None:
-                return {"handled": False, "action": "payment_not_found", "event_type": event_type}
+                return _missing_payment_outcome(
+                    pretix_event, find_payment, event_type, data, invoice_id, ext_id
+                )
 
             mismatch = _verify_payment_bindings(payment, event_type, data, pretix_event)
             if mismatch is not None:
@@ -899,7 +1030,16 @@ def process_webhook_event(
 
             refund = find_refund(pretix_event, withdrawal_id, invoice_id, ext_id)
             if refund is None:
-                return {"handled": False, "action": "refund_not_found", "event_type": event_type}
+                missing_action = _classify_missing_refund(
+                    pretix_event, find_payment, invoice_id, ext_id, data
+                )
+                if missing_action == "refund_not_found":
+                    return {"handled": False, "action": "refund_not_found", "event_type": event_type}
+                return {
+                    "handled": True,
+                    "action": missing_action,
+                    "event_type": event_type,
+                }
 
             mismatch = _verify_refund_bindings(refund, event_type, data, pretix_event)
             if mismatch is not None:
@@ -914,6 +1054,15 @@ def process_webhook_event(
             info = _get_info_dict(refund)
             if _has_processed_event(info, event_id):
                 return {"handled": True, "action": "duplicate_event", "event_type": event_type}
+
+            if getattr(refund, "state", None) in (
+                OrderRefundStates.REFUND_STATE_FAILED,
+                OrderRefundStates.REFUND_STATE_CANCELED,
+            ):
+                _record_processed_event(info, event_id)
+                refund.info_data = info
+                _save_model(refund, update_fields=["info"])
+                return {"handled": True, "action": "ignored_terminal_refund", "event_type": event_type}
 
             info["status"] = "completed"
             if withdrawal_id and not info.get("withdrawal_id"):
@@ -954,7 +1103,16 @@ def process_webhook_event(
 
             refund = find_refund(pretix_event, withdrawal_id, invoice_id, ext_id)
             if refund is None:
-                return {"handled": False, "action": "refund_not_found", "event_type": event_type}
+                missing_action = _classify_missing_refund(
+                    pretix_event, find_payment, invoice_id, ext_id, data
+                )
+                if missing_action == "refund_not_found":
+                    return {"handled": False, "action": "refund_not_found", "event_type": event_type}
+                return {
+                    "handled": True,
+                    "action": missing_action,
+                    "event_type": event_type,
+                }
 
             mismatch = _verify_refund_bindings(refund, event_type, data, pretix_event)
             if mismatch is not None:
@@ -971,7 +1129,14 @@ def process_webhook_event(
                 return {"handled": True, "action": "duplicate_event", "event_type": event_type}
 
             # Check terminal state BEFORE mutating info["status"].
-            if getattr(refund, "state", None) == OrderRefundStates.REFUND_STATE_DONE:
+            if getattr(refund, "state", None) in (
+                OrderRefundStates.REFUND_STATE_DONE,
+                OrderRefundStates.REFUND_STATE_FAILED,
+                OrderRefundStates.REFUND_STATE_CANCELED,
+            ):
+                _record_processed_event(info, event_id)
+                refund.info_data = info
+                _save_model(refund, update_fields=["info"])
                 return {"handled": True, "action": "ignored_terminal_refund", "event_type": event_type}
 
             target_status = "failed" if event_type == "withdrawal.failed" else "cancelled"
@@ -1006,7 +1171,16 @@ def process_webhook_event(
 
             refund = find_refund(pretix_event, withdrawal_id, invoice_id, ext_id)
             if refund is None:
-                return {"handled": False, "action": "refund_not_found", "event_type": event_type}
+                missing_action = _classify_missing_refund(
+                    pretix_event, find_payment, invoice_id, ext_id, data
+                )
+                if missing_action == "refund_not_found":
+                    return {"handled": False, "action": "refund_not_found", "event_type": event_type}
+                return {
+                    "handled": True,
+                    "action": missing_action,
+                    "event_type": event_type,
+                }
 
             mismatch = _verify_refund_bindings(refund, event_type, data, pretix_event)
             if mismatch is not None:
@@ -1166,6 +1340,19 @@ class PaymosWebhookView(_BaseView):
             return _server_config_error("webhook_secret is missing or empty")
         if previous_secret is not None and not isinstance(previous_secret, str):
             return _server_config_error("previous_webhook_secret must be a string")
+
+        cfg_is_test = _configured_env_is_test(pretix_event)
+        if cfg_is_test is not None:
+            expected_env = KeyEnvironment.SANDBOX if cfg_is_test else KeyEnvironment.LIVE
+            primary_secret_env = classify_webhook_secret_environment(secret.strip())
+            if primary_secret_env is not None and primary_secret_env != expected_env:
+                return _server_config_error("webhook_secret prefix does not match configured api_key environment")
+            if isinstance(previous_secret, str) and previous_secret.strip():
+                prev_secret_env = classify_webhook_secret_environment(previous_secret.strip())
+                if prev_secret_env is not None and prev_secret_env != expected_env:
+                    return _server_config_error(
+                        "previous_webhook_secret prefix does not match configured api_key environment"
+                    )
         if (
             isinstance(tolerance, bool)
             or not isinstance(tolerance, int)
@@ -1268,12 +1455,18 @@ class PaymosWebhookView(_BaseView):
                 "Webhook data.is_test must be an explicit boolean.",
             )
 
-        # Unmark transient not_found outcomes so Paymos webhook retries succeed after DB commit.
+        # Unmark transient not_found outcomes and return retryable 503 so Paymos retries after DB commit.
         if outcome.get("handled") is False and outcome.get("action") in (
             "payment_not_found",
             "refund_not_found",
         ):
             dedup.unmark(scoped_key)
+            not_found_action = str(outcome["action"])
+            return _problem_response(
+                503,
+                not_found_action,
+                "Matching payment or refund record is not yet available; retry delivery.",
+            )
 
         is_dup = outcome.get("action") == "duplicate_event"
         return _json_ok_response(

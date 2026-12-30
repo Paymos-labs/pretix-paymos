@@ -613,13 +613,16 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
             )
 
         try:
-            validate_webhook_secret(webhook_secret)
+            validate_webhook_secret(webhook_secret, expected_environment=key_meta.environment)
         except ValueError as exc:
             raise ValidationError(sanitize_for_display(str(exc), (webhook_secret,))) from exc
 
         if previous_webhook_secret:
             try:
-                validate_webhook_secret(previous_webhook_secret)
+                validate_webhook_secret(
+                    previous_webhook_secret,
+                    expected_environment=key_meta.environment,
+                )
             except ValueError as exc:
                 raise ValidationError(
                     sanitize_for_display(str(exc), (previous_webhook_secret,))
@@ -662,7 +665,10 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
             meta = validate_credential_pair(api_key.strip(), api_secret.strip())
             if meta.role != KeyRole.PAYMENT:
                 return None
-            validate_webhook_secret(webhook_secret.strip())
+            validate_webhook_secret(webhook_secret.strip(), expected_environment=meta.environment)
+            prev_secret = self._setting("previous_webhook_secret")
+            if isinstance(prev_secret, str) and prev_secret.strip():
+                validate_webhook_secret(prev_secret.strip(), expected_environment=meta.environment)
             return meta
         except ValueError:
             return None
@@ -900,13 +906,16 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         # Paymos POST /v1/refunds supports server-calculated full and overpayment refunds only.
         return False
 
-    def execute_payment(self, request: Any, payment: Any) -> str:
-        """Create a Paymos invoice via ``POST /v1/invoices`` and return the validated Hosted Checkout URL."""
-        client = self.build_client()
-
-        order = getattr(payment, "order", None)
+    def _assert_environment_matches(
+        self,
+        client: PaymosClient,
+        *,
+        order: Any = None,
+        info: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Fail closed if event.testmode, order.testmode, or stored info['is_test'] disagrees with key env."""
         event_testmode = bool(getattr(self.event, "testmode", False))
-        order_testmode = getattr(order, "testmode", None)
+        order_testmode = getattr(order, "testmode", None) if order is not None else None
         if (event_testmode or order_testmode is True) and client.key_metadata.environment == KeyEnvironment.LIVE:
             raise PaymentException(
                 "Live Paymos API keys (pk_live_*) cannot be used for test-mode events or orders."
@@ -915,6 +924,22 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
             raise PaymentException(
                 "Sandbox Paymos API keys (pk_test_*) cannot be used for live (non-test-mode) events or orders."
             )
+
+        expected_is_test = client.key_metadata.environment == KeyEnvironment.SANDBOX
+        if info is not None and "is_test" in info:
+            stored_is_test = info["is_test"]
+            if not isinstance(stored_is_test, bool) or stored_is_test != expected_is_test:
+                raise PaymentException(
+                    "Stored payment environment does not match the configured Paymos API key."
+                )
+        return expected_is_test
+
+    def execute_payment(self, request: Any, payment: Any) -> str:
+        """Create a Paymos invoice via ``POST /v1/invoices`` and return the validated Hosted Checkout URL."""
+        client = self.build_client()
+
+        order = getattr(payment, "order", None)
+        expected_is_test = self._assert_environment_matches(client, order=order)
 
         raw_currency = getattr(self.event, "currency", None)
         if not isinstance(raw_currency, str) or not is_supported_currency(raw_currency.strip().upper()):
@@ -982,7 +1007,6 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         except ValueError as exc:
             raise PaymentException("Paymos returned a malformed invoice identifier.") from exc
 
-        expected_is_test = client.key_metadata.environment == KeyEnvironment.SANDBOX
         if "is_test" in invoice:
             raw_inv_is_test = invoice["is_test"]
             if not isinstance(raw_inv_is_test, bool) or raw_inv_is_test != expected_is_test:
@@ -1033,8 +1057,19 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
 
         if isinstance(invoice_id, str) and invoice_id.strip():
             client = self.build_client()
+            expected_is_test = self._assert_environment_matches(
+                client,
+                order=getattr(payment, "order", None),
+                info=info,
+            )
             try:
                 response = client.cancel_invoice(invoice_id.strip(), reason=reason)
+                if "is_test" in response:
+                    raw_cancel_is_test = response["is_test"]
+                    if not isinstance(raw_cancel_is_test, bool) or raw_cancel_is_test != expected_is_test:
+                        raise PaymentException(
+                            "Paymos returned a cancel response whose environment does not match the configured API key."
+                        )
                 info["status"] = str(response.get("status") or "cancelled")
             except PaymosApiError as exc:
                 logger.warning(
@@ -1089,6 +1124,17 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
 
         external_order_id = _build_refund_order_id(self.event, refund)
         client = self.build_client()
+        payment_order = getattr(payment, "order", None)
+        refund_order = getattr(refund, "order", None)
+        expected_is_test = self._assert_environment_matches(
+            client,
+            order=payment_order if payment_order is not None else refund_order,
+            info=payment_info,
+        )
+        if refund_order is not None and refund_order is not payment_order:
+            self._assert_environment_matches(client, order=refund_order)
+        if "is_test" in refund_info:
+            self._assert_environment_matches(client, info=refund_info)
 
         try:
             result = client.create_refund(
@@ -1099,6 +1145,12 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         except PaymosError as exc:
             logger.error("Paymos execute_refund failed: %s", redact_secrets(str(exc)))
             raise PaymentException("Could not initiate Paymos refund.") from exc
+
+        raw_refund_is_test = result.get("is_test")
+        if not isinstance(raw_refund_is_test, bool) or raw_refund_is_test != expected_is_test:
+            raise PaymentException(
+                "Paymos returned a refund whose environment does not match the configured API key."
+            )
 
         remote_status = str(result.get("status") or "created")
         refund_info.update(
@@ -1111,9 +1163,7 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
                 "currency": str(result.get("currency") or ""),
                 "network": str(result.get("network") or ""),
                 "external_order_id": external_order_id,
-                "is_test": bool(
-                    result.get("is_test", client.key_metadata.environment == KeyEnvironment.SANDBOX)
-                ),
+                "is_test": raw_refund_is_test,
             }
         )
         refund.info_data = refund_info

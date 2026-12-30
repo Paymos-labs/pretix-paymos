@@ -714,7 +714,8 @@ def test_c3_c4_h2_h8_h9_m2_l3_webhook_hardening_and_canonical_lifecycle() -> Non
     assert resp_curr.json()["action"] == "binding_mismatch"
     assert pay_live.confirm_calls == 0
 
-    # C3: Conflicting external_order_id for stored invoice_id blocked (and never matched)!
+    # C3 & B9-12: Conflicting external_order_id for stored invoice_id is never matched/confirmed
+    # (returns retryable 503 payment_not_found or binding_mismatch).
     resp_conf = _deliver(
         "evt_ext_conflict",
         "invoice.paid",
@@ -726,7 +727,9 @@ def test_c3_c4_h2_h8_h9_m2_l3_webhook_hardening_and_canonical_lifecycle() -> Non
             "order": {"external_id": "OTHER-ORDER", "amount": "25.00", "currency": "USD"},
         },
     )
-    assert resp_conf.json()["action"] in ("payment_not_found", "binding_mismatch")
+    assert (resp_conf.status_code == 503 and resp_conf.json()["code"] == "payment_not_found") or (
+        resp_conf.json().get("action") == "binding_mismatch"
+    )
     assert pay_live.confirm_calls == 0
 
     # C3: Status inconsistent with event_type blocked!
@@ -864,13 +867,14 @@ def test_c3_c4_h2_h8_h9_m2_l3_webhook_hardening_and_canonical_lifecycle() -> Non
     assert resp_quota.json()["action"] == "quota_exceeded"
     assert pay_quota.info_data["quota_exceeded"] is True
 
-    # H9: payment_not_found unmarks dedup so retry after DB commit succeeds!
+    # H9 & B9-12: payment_not_found unmarks dedup and returns retryable 503 so retry after DB commit succeeds!
     resp_race1 = _deliver(
         "evt_race_1",
         "invoice.paid",
         {"invoice_id": "inv_late_commit", "project_id": "prj_ev1", "status": "paid", "is_test": False},
     )
-    assert resp_race1.json()["action"] == "payment_not_found"
+    assert resp_race1.status_code == 503
+    assert resp_race1.json()["code"] == "payment_not_found"
 
     late_committed = _MockOrderPayment(
         order=order1,
@@ -884,8 +888,56 @@ def test_c3_c4_h2_h8_h9_m2_l3_webhook_hardening_and_canonical_lifecycle() -> Non
         "invoice.paid",
         {"invoice_id": "inv_late_commit", "project_id": "prj_ev1", "status": "paid", "is_test": False},
     )
+    assert resp_race2.status_code == 200
     assert resp_race2.json()["action"] == "payment_confirmed"
     assert late_committed.state == OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+
+    # B9-12: refund_not_found also unmarks dedup and returns retryable 503 so retry after DB commit succeeds!
+    resp_ref_race1 = _deliver(
+        "evt_ref_race_1",
+        "withdrawal.completed",
+        {
+            "withdrawal_id": "wdr_late_ref",
+            "invoice_id": "inv_late_commit",
+            "external_order_id": "refund-ev1-ORD1-R-9",
+            "type": "refund",
+            "project_id": "prj_ev1",
+            "status": "completed",
+            "is_test": False,
+        },
+    )
+    assert resp_ref_race1.status_code == 503
+    assert resp_ref_race1.json()["code"] == "refund_not_found"
+
+    late_refund = _MockOrderRefund(
+        order=order1,
+        payment=late_committed,
+        amount=Decimal("15.00"),
+        state=OrderRefundStates.REFUND_STATE_TRANSIT,
+        info_data={
+            "withdrawal_id": "wdr_late_ref",
+            "invoice_id": "inv_late_commit",
+            "external_order_id": "refund-ev1-ORD1-R-9",
+            "is_test": False,
+        },
+    )
+    event.paymos_refunds.append(late_refund)
+    resp_ref_race2 = _deliver(
+        "evt_ref_race_1",
+        "withdrawal.completed",
+        {
+            "withdrawal_id": "wdr_late_ref",
+            "invoice_id": "inv_late_commit",
+            "external_order_id": "refund-ev1-ORD1-R-9",
+            "type": "refund",
+            "project_id": "prj_ev1",
+            "status": "completed",
+            "is_test": False,
+        },
+    )
+    assert resp_ref_race2.status_code == 200
+    assert resp_ref_race2.json()["action"] == "refund_completed"
+    assert late_refund.state == OrderRefundStates.REFUND_STATE_DONE
 
     # H9: Event-scoped dedup allows same event_id across two distinct events independently.
     event2 = _MockEvent(
@@ -1086,3 +1138,730 @@ def test_env_isolation_rejects_mismatched_keys_and_missing_or_nonbool_is_test() 
         assert resp_stale.json()["action"] == "binding_mismatch"
         assert pay_stale_sandbox.confirm_calls == 0
         assert pay_stale_sandbox.state == OrderPaymentStates.PAYMENT_STATE_PENDING
+
+
+def test_a10_03_cancel_and_refund_enforce_strict_environment_and_boolean_is_test() -> None:
+    live_key = _synth_live_key("a1003")
+    live_secret = _synth_live_secret("a1003")
+    api_calls: list[str] = []
+    refund_response_is_test: list[Any] = [False]
+
+    class _StrictEnvHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            api_calls.append(self.path)
+            if self.path == "/v1/refunds":
+                payload: dict[str, Any] = {
+                    "withdrawal_id": "wdr_a1003_1",
+                    "invoice_id": body["invoice_id"],
+                    "mode": body["mode"],
+                    "amount": "50.00",
+                    "currency": "USDT",
+                    "network": "TON",
+                    "status": "created",
+                }
+                val = refund_response_is_test[0]
+                if val is not _OMIT:
+                    payload["is_test"] = val
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                data = json.dumps({"invoice_id": "inv_a1003", "status": "cancelled"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+    _OMIT = object()
+
+    with _MockPaymosServer(_StrictEnvHandler) as srv:
+        live_event = _MockEvent(
+            slug="livea10",
+            currency="USD",
+            testmode=False,
+            settings={
+                "payment_paymos_project_id": "prj_a10",
+                "payment_paymos_api_key": live_key,
+                "payment_paymos_api_secret": live_secret,
+                "payment_paymos_webhook_secret": "whsec_a10",
+            },
+        )
+        live_provider = PaymosPaymentProvider(live_event, api_base_url=srv.base_url, allow_loopback_http=True)
+
+        # 1. cancel_payment rejects testmode order and mismatched/non-bool stored info["is_test"] BEFORE calling API
+        for bad_payment in (
+            _MockOrderPayment(
+                order=_MockOrder(code="TM1", testmode=True),
+                amount=Decimal("50.00"),
+                state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+                info_data={"invoice_id": "inv_sb_1", "is_test": False},
+            ),
+            _MockOrderPayment(
+                order=_MockOrder(code="TM2", testmode=False),
+                amount=Decimal("50.00"),
+                state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+                info_data={"invoice_id": "inv_sb_2", "is_test": True},
+            ),
+            _MockOrderPayment(
+                order=_MockOrder(code="TM3", testmode=False),
+                amount=Decimal("50.00"),
+                state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+                info_data={"invoice_id": "inv_sb_3", "is_test": "false"},
+            ),
+        ):
+            with pytest.raises(PaymentException):
+                live_provider.cancel_payment(bad_payment)
+        assert api_calls == []
+
+        # 2. cancel_payment rejects live key when event.testmode=True BEFORE calling API
+        test_event_live_key = _MockEvent(
+            slug="testa10",
+            currency="USD",
+            testmode=True,
+            settings=dict(live_event.settings),
+        )
+        bad_ev_provider = PaymosPaymentProvider(test_event_live_key, api_base_url=srv.base_url, allow_loopback_http=True)
+        with pytest.raises(PaymentException, match="Live Paymos API keys"):
+            bad_ev_provider.cancel_payment(
+                _MockOrderPayment(
+                    order=_MockOrder(code="TM4", testmode=True),
+                    amount=Decimal("50.00"),
+                    state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+                    info_data={"invoice_id": "inv_sb_4", "is_test": False},
+                )
+            )
+        assert api_calls == []
+
+        # 3. execute_refund rejects testmode order and mismatched/non-bool payment_info["is_test"] BEFORE calling API
+        for bad_pay_for_refund in (
+            _MockOrderPayment(
+                order=_MockOrder(code="RF1", testmode=True),
+                amount=Decimal("50.00"),
+                state=OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
+                info_data={"invoice_id": "inv_rf_1", "is_test": False},
+            ),
+            _MockOrderPayment(
+                order=_MockOrder(code="RF2", testmode=False),
+                amount=Decimal("50.00"),
+                state=OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
+                info_data={"invoice_id": "inv_rf_2", "is_test": True},
+            ),
+            _MockOrderPayment(
+                order=_MockOrder(code="RF3", testmode=False),
+                amount=Decimal("50.00"),
+                state=OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
+                info_data={"invoice_id": "inv_rf_3", "is_test": "false"},
+            ),
+        ):
+            bad_ref = _MockOrderRefund(order=bad_pay_for_refund.order, payment=bad_pay_for_refund, amount=Decimal("50.00"))
+            with pytest.raises(PaymentException):
+                live_provider.execute_refund(bad_ref)
+        assert api_calls == []
+
+        # 4. execute_refund rejects missing, non-bool ("false", 0, None), or mismatched (True) result["is_test"]
+        good_live_order = _MockOrder(code="RFOK", testmode=False)
+        good_live_pay = _MockOrderPayment(
+            order=good_live_order,
+            amount=Decimal("50.00"),
+            state=OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
+            info_data={"invoice_id": "inv_rf_ok", "is_test": False},
+        )
+        for bad_val in (_OMIT, None, "false", 0, 1, True):
+            refund_response_is_test[0] = bad_val
+            ref = _MockOrderRefund(order=good_live_order, payment=good_live_pay, amount=Decimal("50.00"))
+            with pytest.raises(PaymentException, match="environment"):
+                live_provider.execute_refund(ref)
+            assert ref.state == OrderRefundStates.REFUND_STATE_CREATED
+
+        # 5. Strict boolean False succeeds for live refund
+        refund_response_is_test[0] = False
+        ok_ref = _MockOrderRefund(order=good_live_order, payment=good_live_pay, amount=Decimal("50.00"))
+        live_provider.execute_refund(ok_ref)
+        assert ok_ref.state == OrderRefundStates.REFUND_STATE_TRANSIT
+        assert ok_ref.info_data["is_test"] is False
+
+
+def test_r9_a6_07_terminal_payments_never_reopen_or_mutate_status_on_paid_webhooks() -> None:
+    secret = "whsec_r9a607_pretix"
+    now = 1700000000
+    event = _MockEvent(
+        slug="conf_r9a607",
+        pk=77,
+        currency="USD",
+        testmode=True,
+        settings={
+            "payment_paymos_project_id": "prj_r9a607",
+            "payment_paymos_api_key": "pk_test_r9a607",
+            "payment_paymos_webhook_secret": secret,
+        },
+    )
+
+    cases = [
+        (
+            "inv_r9a607_failed",
+            OrderPaymentStates.PAYMENT_STATE_FAILED,
+            "expired",
+        ),
+        (
+            "inv_r9a607_canceled",
+            OrderPaymentStates.PAYMENT_STATE_CANCELED,
+            "cancelled",
+        ),
+        (
+            "inv_r9a607_refunded",
+            OrderPaymentStates.PAYMENT_STATE_REFUNDED,
+            "refunded",
+        ),
+    ]
+    payments_by_inv: dict[str, _MockOrderPayment] = {}
+    for idx, (inv_id, state, initial_status) in enumerate(cases, start=1):
+        pay = _MockOrderPayment(
+            order=_MockOrder(code=f"TERM{idx}", event=event, testmode=True),
+            amount=Decimal("42.00"),
+            state=state,
+            info_data={
+                "invoice_id": inv_id,
+                "currency": "USD",
+                "status": initial_status,
+                "is_test": True,
+            },
+        )
+        payments_by_inv[inv_id] = pay
+        event.paymos_payments.append(pay)
+
+    view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=EventDeduplicator())
+
+    def _post(event_id: str, event_type: str, data: dict[str, Any], *, target_view: Any = view) -> Any:
+        raw = json.dumps(
+            {
+                "event_id": event_id,
+                "event_type": event_type,
+                "version": 1,
+                "occurred_at": now,
+                "data": data,
+            }
+        ).encode("utf-8")
+        sig = build_webhook_signature_header(secret, now, raw)
+        return target_view(
+            _MockHttpRequest(
+                method="POST",
+                body=raw,
+                headers={"X-Webhook-Signature": sig},
+                event=event,
+            )
+        )
+
+    for inv_id, expected_state, initial_status in cases:
+        payment = payments_by_inv[inv_id]
+        for event_type, payload_status in (("invoice.paid", "paid"), ("invoice.paid_over", "paid_over")):
+            event_id = f"evt_{inv_id}_{payload_status}"
+            payload_data = {
+                "invoice_id": inv_id,
+                "project_id": "prj_r9a607",
+                "status": payload_status,
+                "is_test": True,
+                "order": {"amount": "42.00", "currency": "USD"},
+                "payment": {"network": "TON", "currency": "USDT"},
+            }
+            resp = _post(event_id, event_type, payload_data)
+            assert resp.status_code == 200
+            assert resp.json() == {
+                "received": True,
+                "duplicate": False,
+                "action": "ignored_terminal_payment",
+            }
+            assert payment.state == expected_state
+            assert payment.confirm_calls == 0
+            assert payment.info_data["status"] == initial_status
+            assert payment.info_data["settled_after_terminal"] is True
+            assert event_id in payment.info_data["processed_event_ids"]
+            assert "network" not in payment.info_data
+
+            # Multi-worker redelivery (fresh EventDeduplicator) hits DB-persisted processed_event_ids
+            fresh_view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=EventDeduplicator())
+            dup_resp = _post(event_id, event_type, payload_data, target_view=fresh_view)
+            assert dup_resp.status_code == 200
+            assert dup_resp.json() == {
+                "received": True,
+                "duplicate": True,
+                "action": "duplicate_event",
+            }
+            assert payment.confirm_calls == 0
+
+
+def test_r9_a6_08_foreign_refunds_return_200_while_local_event_refund_races_still_return_503() -> None:
+    secret = "whsec_r9a608_pretix"
+    now = 1700000000
+    event = _MockEvent(
+        slug="ev1",
+        pk=88,
+        currency="USD",
+        testmode=True,
+        settings={
+            "payment_paymos_project_id": "prj_shared",
+            "payment_paymos_api_key": "pk_test_shared",
+            "payment_paymos_webhook_secret": secret,
+        },
+    )
+    local_order = _MockOrder(code="LOC1", event=event, testmode=True)
+    local_payment = _MockOrderPayment(
+        order=local_order,
+        amount=Decimal("25.00"),
+        state=OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
+        info_data={"invoice_id": "inv_local_ev1", "currency": "USD", "is_test": True},
+    )
+    event.paymos_payments.append(local_payment)
+
+    dedup = EventDeduplicator()
+    view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=dedup)
+
+    def _post(event_id: str, event_type: str, data: dict[str, Any]) -> Any:
+        raw = json.dumps(
+            {
+                "event_id": event_id,
+                "event_type": event_type,
+                "version": 1,
+                "occurred_at": now,
+                "data": data,
+            }
+        ).encode("utf-8")
+        sig = build_webhook_signature_header(secret, now, raw)
+        return view(
+            _MockHttpRequest(
+                method="POST",
+                body=raw,
+                headers={"X-Webhook-Signature": sig},
+                event=event,
+            )
+        )
+
+    # 1. Foreign refunds across all refund withdrawal event types (other event, other CMS, slug prefix collision)
+    foreign_cases = [
+        ("evt_for_1", "withdrawal.completed", "completed", "inv_other_store", "wc-refund-101"),
+        ("evt_for_2", "withdrawal.failed", "failed", "inv_other_ev2", "refund-ev2-ORD1-R-1"),
+        ("evt_for_3", "withdrawal.cancelled", "cancelled", "inv_other_ev10", "refund-ev10-ORD1-R-1"),
+        ("evt_for_4", "withdrawal.completion_rewound", "signed", "inv_other_dash", None),
+    ]
+    for eid, etype, status_val, foreign_inv, foreign_ext in foreign_cases:
+        payload: dict[str, Any] = {
+            "withdrawal_id": f"wdr_{eid}",
+            "invoice_id": foreign_inv,
+            "type": "refund",
+            "project_id": "prj_shared",
+            "status": status_val,
+            "is_test": True,
+        }
+        if foreign_ext is not None:
+            payload["external_order_id"] = foreign_ext
+
+        resp = _post(eid, etype, payload)
+        assert resp.status_code == 200, f"Expected 200 for foreign refund {eid}"
+        assert resp.json() == {
+            "received": True,
+            "duplicate": False,
+            "action": "ignored_foreign_refund",
+        }
+
+        # Dedup MUST remain marked for foreign refunds so redelivery is immediately deduplicated
+        resp_dup = _post(eid, etype, payload)
+        assert resp_dup.status_code == 200
+        assert resp_dup.json() == {"received": True, "duplicate": True}
+
+    # 2. Dashboard-initiated refund on a local invoice (no refund-{slug}- prefix) -> HTTP 200 + dedup kept!
+    dash_payload = {
+        "withdrawal_id": "wdr_local_dash_1",
+        "invoice_id": "inv_local_ev1",
+        "external_order_id": "dashboard-refund-local",
+        "mode": "full",
+        "type": "refund",
+        "project_id": "prj_shared",
+        "status": "completed",
+        "is_test": True,
+    }
+    resp_dash_200 = _post("evt_local_dash_1", "withdrawal.completed", dash_payload)
+    assert resp_dash_200.status_code == 200
+    assert resp_dash_200.json() == {
+        "received": True,
+        "duplicate": False,
+        "action": "observed_external_refund",
+    }
+    resp_dash_dup = _post("evt_local_dash_1", "withdrawal.completed", dash_payload)
+    assert resp_dash_dup.status_code == 200
+    assert resp_dash_dup.json() == {"received": True, "duplicate": True}
+
+    # 3. Same-event refund commit race identified by refund-{event.slug}- prefix -> retryable 503 + retry succeeds
+    prefix_race_payload = {
+        "withdrawal_id": "wdr_prefix_race_1",
+        "invoice_id": "inv_local_ev1",
+        "external_order_id": "refund-ev1-LOC1-R-1",
+        "mode": "full",
+        "type": "refund",
+        "project_id": "prj_shared",
+        "status": "completed",
+        "is_test": True,
+    }
+    resp_prefix_503 = _post("evt_prefix_race_1", "withdrawal.completed", prefix_race_payload)
+    assert resp_prefix_503.status_code == 503
+    assert resp_prefix_503.json()["code"] == "refund_not_found"
+
+    committed_refund = _MockOrderRefund(
+        order=local_order,
+        payment=local_payment,
+        amount=Decimal("25.00"),
+        state=OrderRefundStates.REFUND_STATE_TRANSIT,
+        info_data={
+            "withdrawal_id": "wdr_prefix_race_1",
+            "invoice_id": "inv_local_ev1",
+            "external_order_id": "refund-ev1-LOC1-R-1",
+            "is_test": True,
+        },
+    )
+    event.paymos_refunds.append(committed_refund)
+    resp_ok = _post("evt_prefix_race_1", "withdrawal.completed", prefix_race_payload)
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["action"] == "refund_completed"
+    assert committed_refund.state == OrderRefundStates.REFUND_STATE_DONE
+
+
+def test_r10_a4_02_overpayment_refunds_foreign_invoices_and_terminal_cross_mutations() -> None:
+    secret = "whsec_r10a402_pretix"
+    now = 1700000000
+    event = _MockEvent(
+        slug="ev10",
+        pk=102,
+        currency="USD",
+        testmode=True,
+        settings={
+            "payment_paymos_project_id": "prj_ev10",
+            "payment_paymos_api_key": "pk_test_ev10",
+            "payment_paymos_webhook_secret": secret,
+        },
+    )
+    order = _MockOrder(code="ORD10", event=event, testmode=True)
+    pay_canceled = _MockOrderPayment(
+        order=order,
+        amount=Decimal("30.00"),
+        local_id=1,
+        state=OrderPaymentStates.PAYMENT_STATE_CANCELED,
+        info_data={"invoice_id": "inv_canc_10", "status": "cancelled", "currency": "USD", "is_test": True},
+    )
+    pay_failed = _MockOrderPayment(
+        order=order,
+        amount=Decimal("30.00"),
+        local_id=2,
+        state=OrderPaymentStates.PAYMENT_STATE_FAILED,
+        info_data={"invoice_id": "inv_fail_10", "status": "expired", "currency": "USD", "is_test": True},
+    )
+    pay_confirmed = _MockOrderPayment(
+        order=order,
+        amount=Decimal("30.00"),
+        local_id=3,
+        state=OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
+        info_data={"invoice_id": "inv_conf_10", "status": "paid", "currency": "USD", "is_test": True},
+    )
+    ref_failed = _MockOrderRefund(
+        order=order,
+        payment=pay_confirmed,
+        amount=Decimal("30.00"),
+        local_id=1,
+        state=OrderRefundStates.REFUND_STATE_FAILED,
+        info_data={"withdrawal_id": "wdr_fail_10", "invoice_id": "inv_conf_10", "status": "failed", "is_test": True},
+    )
+    ref_canceled = _MockOrderRefund(
+        order=order,
+        payment=pay_confirmed,
+        amount=Decimal("30.00"),
+        local_id=2,
+        state=OrderRefundStates.REFUND_STATE_CANCELED,
+        info_data={"withdrawal_id": "wdr_canc_10", "invoice_id": "inv_conf_10", "status": "cancelled", "is_test": True},
+    )
+    event.paymos_payments = [pay_canceled, pay_failed, pay_confirmed]
+    event.paymos_refunds = [ref_failed, ref_canceled]
+
+    view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=EventDeduplicator())
+
+    def _post(event_id: str, event_type: str, data: dict[str, Any]) -> Any:
+        raw = json.dumps(
+            {
+                "event_id": event_id,
+                "event_type": event_type,
+                "version": 1,
+                "occurred_at": now,
+                "data": data,
+            }
+        ).encode("utf-8")
+        sig = build_webhook_signature_header(secret, now, raw)
+        return view(
+            _MockHttpRequest(
+                method="POST",
+                body=raw,
+                headers={"X-Webhook-Signature": sig},
+                event=event,
+            )
+        )
+
+    # 1. Overpayment refund on local invoice (even carrying refund-{slug}- prefix) -> HTTP 200 + dedup kept!
+    overpay_data = {
+        "withdrawal_id": "wdr_overpay_10",
+        "invoice_id": "inv_conf_10",
+        "external_order_id": "refund-ev10-ORD10-R-9",
+        "mode": "overpayment",
+        "type": "refund",
+        "project_id": "prj_ev10",
+        "status": "completed",
+        "is_test": True,
+    }
+    resp_op = _post("evt_overpay_10", "withdrawal.completed", overpay_data)
+    assert resp_op.status_code == 200
+    assert resp_op.json()["action"] == "observed_external_refund"
+    assert _post("evt_overpay_10", "withdrawal.completed", overpay_data).json() == {
+        "received": True,
+        "duplicate": True,
+    }
+
+    # 2. Foreign invoice.* (wrong project_id OR foreign event external_order_id) -> HTTP 200 ignored_foreign_invoice + dedup kept
+    for eid, etype, inv_data in (
+        (
+            "evt_foreign_inv_prj",
+            "invoice.paid",
+            {
+                "invoice_id": "inv_other_prj",
+                "project_id": "prj_other_999",
+                "status": "paid",
+                "is_test": True,
+                "order": {"external_id": "ev10-ORD99-P-1", "amount": "30.00", "currency": "USD"},
+            },
+        ),
+        (
+            "evt_foreign_inv_slug",
+            "invoice.expired",
+            {
+                "invoice_id": "inv_other_ev2",
+                "project_id": "prj_ev10",
+                "status": "expired",
+                "is_test": True,
+                "order": {"external_id": "ev2-ORD99-P-1", "amount": "30.00", "currency": "USD"},
+            },
+        ),
+        (
+            "evt_foreign_inv_canc",
+            "invoice.cancelled",
+            {
+                "invoice_id": "inv_other_woo",
+                "project_id": "prj_ev10",
+                "status": "cancelled",
+                "is_test": True,
+                "order": {"external_id": "woo-order-77", "amount": "30.00", "currency": "USD"},
+            },
+        ),
+    ):
+        resp_fi = _post(eid, etype, inv_data)
+        assert resp_fi.status_code == 200, eid
+        assert resp_fi.json()["action"] == "ignored_foreign_invoice", eid
+        assert _post(eid, etype, inv_data).json() == {"received": True, "duplicate": True}, eid
+
+    # Genuine same-event invoice commit race -> STILL returns retryable 503!
+    resp_race_inv = _post(
+        "evt_same_ev_inv_race",
+        "invoice.paid",
+        {
+            "invoice_id": "inv_race_ev10",
+            "project_id": "prj_ev10",
+            "status": "paid",
+            "is_test": True,
+            "order": {"external_id": "ev10-ORD99-P-1", "amount": "30.00", "currency": "USD"},
+        },
+    )
+    assert resp_race_inv.status_code == 503
+    assert resp_race_inv.json()["code"] == "payment_not_found"
+
+    # 3. Terminal cross-mutation guards:
+    # (a) withdrawal.completed MUST NOT reopen FAILED or CANCELED refund
+    for eid, wdr_id, ref_obj, expected_state, expected_status in (
+        ("evt_reopen_fail_ref", "wdr_fail_10", ref_failed, OrderRefundStates.REFUND_STATE_FAILED, "failed"),
+        ("evt_reopen_canc_ref", "wdr_canc_10", ref_canceled, OrderRefundStates.REFUND_STATE_CANCELED, "cancelled"),
+    ):
+        resp_rf = _post(
+            eid,
+            "withdrawal.completed",
+            {
+                "withdrawal_id": wdr_id,
+                "invoice_id": "inv_conf_10",
+                "type": "refund",
+                "project_id": "prj_ev10",
+                "status": "completed",
+                "is_test": True,
+            },
+        )
+        assert resp_rf.status_code == 200
+        assert resp_rf.json()["action"] == "ignored_terminal_refund"
+        assert ref_obj.state == expected_state
+        assert ref_obj.done_calls == 0
+        assert ref_obj.info_data["status"] == expected_status
+
+    # (b) invoice.expired / invoice.underpaid MUST NOT overwrite CANCELED payment -> FAILED
+    for eid, etype, pstatus in (
+        ("evt_exp_on_canc", "invoice.expired", "expired"),
+        ("evt_under_on_canc", "invoice.underpaid", "underpaid"),
+    ):
+        resp_pc = _post(
+            eid,
+            etype,
+            {"invoice_id": "inv_canc_10", "project_id": "prj_ev10", "status": pstatus, "is_test": True},
+        )
+        assert resp_pc.status_code == 200
+        assert resp_pc.json()["action"] == "ignored_terminal_payment"
+        assert pay_canceled.state == OrderPaymentStates.PAYMENT_STATE_CANCELED
+        assert pay_canceled.fail_calls == 0
+        assert pay_canceled.info_data["status"] == "cancelled"
+
+    # (c) invoice.cancelled MUST NOT overwrite FAILED payment -> CANCELED
+    resp_pf = _post(
+        "evt_canc_on_fail",
+        "invoice.cancelled",
+        {"invoice_id": "inv_fail_10", "project_id": "prj_ev10", "status": "cancelled", "is_test": True},
+    )
+    assert resp_pf.status_code == 200
+    assert resp_pf.json()["action"] == "ignored_terminal_payment"
+    assert pay_failed.state == OrderPaymentStates.PAYMENT_STATE_FAILED
+    assert pay_failed.info_data["status"] == "expired"
+
+
+def test_r10_a4_09_whsec_prefix_parity_in_redactor_payment_and_views() -> None:
+    from pretix_paymos.redactor import (
+        KeyEnvironment,
+        classify_webhook_secret_environment,
+        validate_webhook_secret,
+    )
+
+    live_key = _synth_live_key("r10whsec")
+    live_secret = _synth_live_secret("r10whsec")
+    now = 1700000000
+
+    assert classify_webhook_secret_environment("whsec_live_1") == KeyEnvironment.LIVE
+    assert classify_webhook_secret_environment("whsec_test_1") == KeyEnvironment.SANDBOX
+    assert classify_webhook_secret_environment("whsec_generic_1") is None
+
+    validate_webhook_secret("whsec_live_1", expected_environment=KeyEnvironment.LIVE)
+    validate_webhook_secret("whsec_test_1", expected_environment=KeyEnvironment.SANDBOX)
+    validate_webhook_secret("whsec_generic_1", expected_environment=KeyEnvironment.LIVE)
+    validate_webhook_secret("whsec_generic_1", expected_environment=KeyEnvironment.SANDBOX)
+    with pytest.raises(ValueError, match="Webhook secret prefix"):
+        validate_webhook_secret("whsec_test_1", expected_environment=KeyEnvironment.LIVE)
+    with pytest.raises(ValueError, match="Webhook secret prefix"):
+        validate_webhook_secret("whsec_live_1", expected_environment=KeyEnvironment.SANDBOX)
+
+    # 1. settings_form_clean & _validated_key_metadata_or_none enforce whsec_live_/whsec_test_ parity
+    live_event = _MockEvent(
+        slug="live_whsec",
+        currency="USD",
+        testmode=False,
+        settings={
+            "payment_paymos_project_id": "prj_live_w",
+            "payment_paymos_api_key": live_key,
+            "payment_paymos_api_secret": live_secret,
+            "payment_paymos_webhook_secret": "whsec_test_wrong",
+        },
+    )
+    live_provider = PaymosPaymentProvider(live_event)
+    assert live_provider._validated_key_metadata_or_none() is None
+    assert live_provider.is_allowed(None, total=Decimal("10.00")) is False
+    with pytest.raises(ValidationError, match="Webhook secret prefix"):
+        live_provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_live_w",
+                "payment_paymos_api_key": live_key,
+                "payment_paymos_api_secret": live_secret,
+                "payment_paymos_webhook_secret": "whsec_test_wrong",
+            }
+        )
+    with pytest.raises(ValidationError, match="Webhook secret prefix"):
+        live_provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_live_w",
+                "payment_paymos_api_key": live_key,
+                "payment_paymos_api_secret": live_secret,
+                "payment_paymos_webhook_secret": "whsec_live_ok",
+                "payment_paymos_previous_webhook_secret": "whsec_test_prev_wrong",
+            }
+        )
+
+    # Generic unprefixed whsec_* and matching whsec_live_* pass settings_form_clean and is_allowed
+    for ok_secret in ("whsec_live_ok", "whsec_generic_ok"):
+        live_event.settings["payment_paymos_webhook_secret"] = ok_secret
+        live_provider.settings_form_clean(
+            {
+                "payment_paymos_project_id": "prj_live_w",
+                "payment_paymos_api_key": live_key,
+                "payment_paymos_api_secret": live_secret,
+                "payment_paymos_webhook_secret": ok_secret,
+            }
+        )
+        assert live_provider.is_allowed(None, total=Decimal("10.00")) is True
+
+    # Sandbox event rejects whsec_live_*
+    sbx_event = _MockEvent(
+        slug="sbx_whsec",
+        currency="USD",
+        testmode=True,
+        settings={
+            "payment_paymos_project_id": "prj_sbx_w",
+            "payment_paymos_api_key": "pk_test_sbx",
+            "payment_paymos_api_secret": "sk_test_sbx",
+            "payment_paymos_webhook_secret": "whsec_live_wrong",
+        },
+    )
+    sbx_provider = PaymosPaymentProvider(sbx_event)
+    assert sbx_provider._validated_key_metadata_or_none() is None
+    assert sbx_provider.is_allowed(None, total=Decimal("10.00")) is False
+
+    # 2. PaymosWebhookView rejects mismatched primary/previous whsec_* with uniform 401 BEFORE dedup
+    dedup = EventDeduplicator()
+    view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=dedup)
+    live_event.settings["payment_paymos_webhook_secret"] = "whsec_test_wrong"
+    raw = json.dumps(
+        {
+            "event_id": "evt_whsec_mismatch_1",
+            "event_type": "invoice.confirming",
+            "version": 1,
+            "occurred_at": now,
+            "data": {"invoice_id": "inv_1", "is_test": False},
+        }
+    ).encode("utf-8")
+    sig = build_webhook_signature_header("whsec_test_wrong", now, raw)
+    resp = view(
+        _MockHttpRequest(
+            method="POST",
+            body=raw,
+            headers={"X-Webhook-Signature": sig},
+            event=live_event,
+        )
+    )
+    assert resp.status_code == 401
+    assert resp.json()["code"] == "invalid_signature"
+    assert dedup.seen(f"acme:live_whsec:1:evt_whsec_mismatch_1") is False
+
+    # Previous secret mismatch is also rejected with 401
+    live_event.settings["payment_paymos_webhook_secret"] = "whsec_live_ok"
+    live_event.settings["payment_paymos_previous_webhook_secret"] = "whsec_test_prev_wrong"
+    sig_ok = build_webhook_signature_header("whsec_live_ok", now, raw)
+    resp_prev = view(
+        _MockHttpRequest(
+            method="POST",
+            body=raw,
+            headers={"X-Webhook-Signature": sig_ok},
+            event=live_event,
+        )
+    )
+    assert resp_prev.status_code == 401
+    assert resp_prev.json()["code"] == "invalid_signature"
