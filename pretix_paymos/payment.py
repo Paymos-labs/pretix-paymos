@@ -1111,6 +1111,11 @@ class PaymosPaymentProvider(_PretixBasePaymentProvider):
         mode = "overpayment" if requested_mode == "overpayment" else "full"
 
         if mode == "full":
+            if str(payment_info.get("status") or "").strip().lower() == "paid_over":
+                raise PaymentException(
+                    "Cannot execute a full refund on an overpaid Paymos invoice; "
+                    "use overpayment mode or reconcile manually."
+                )
             try:
                 refund_dec = Decimal(str(refund.amount))
                 payment_dec = Decimal(str(payment.amount))

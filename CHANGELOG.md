@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.4] - 2027-01-01
+
+- fix(plugins): enforce fail-closed auth, refund/lock guards, and invoice ownership across 23 plugins
+
 ## [1.0.3] - 2026-12-30
 
 - fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)

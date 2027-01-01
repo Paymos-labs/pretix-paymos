@@ -1849,7 +1849,7 @@ def test_r10_a4_09_whsec_prefix_parity_in_redactor_payment_and_views() -> None:
     )
     assert resp.status_code == 401
     assert resp.json()["code"] == "invalid_signature"
-    assert dedup.seen(f"acme:live_whsec:1:evt_whsec_mismatch_1") is False
+    assert dedup.seen("acme:live_whsec:1:evt_whsec_mismatch_1") is False
 
     # Previous secret mismatch is also rejected with 401
     live_event.settings["payment_paymos_webhook_secret"] = "whsec_live_ok"
@@ -1865,3 +1865,142 @@ def test_r10_a4_09_whsec_prefix_parity_in_redactor_payment_and_views() -> None:
     )
     assert resp_prev.status_code == 401
     assert resp_prev.json()["code"] == "invalid_signature"
+
+
+def test_execute_refund_rejects_full_mode_on_paid_over_and_allows_overpayment_mode() -> None:
+    """mode='full' is rejected on paid_over invoices with 0 API refund calls, while mode='overpayment' succeeds."""
+    api_calls: list[dict[str, Any]] = []
+    secret = "whsec_paid_over_ref"
+    now = 1700000000
+
+    class _RefundMockHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            api_calls.append({"path": self.path, "body": body})
+            payload = json.dumps(
+                {
+                    "withdrawal_id": f"wdr_{body['mode']}_1",
+                    "invoice_id": body["invoice_id"],
+                    "mode": body["mode"],
+                    "amount": "5.00" if body["mode"] == "overpayment" else "50.00",
+                    "currency": "USDT",
+                    "network": "TON",
+                    "status": "created",
+                    "is_test": True,
+                }
+            ).encode("utf-8")
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with _MockPaymosServer(_RefundMockHandler) as srv:
+        event = _MockEvent(
+            slug="overpay2026",
+            pk=123,
+            currency="USD",
+            testmode=True,
+            settings={
+                "payment_paymos_project_id": "prj_overpay_1",
+                "payment_paymos_api_key": "pk_test_overpay",
+                "payment_paymos_api_secret": "sk_test_overpay",
+                "payment_paymos_webhook_secret": secret,
+            },
+        )
+        order = _MockOrder(code="OVR1", event=event, testmode=True)
+        payment = _MockOrderPayment(
+            order=order,
+            amount=Decimal("50.00"),
+            local_id=1,
+            state=OrderPaymentStates.PAYMENT_STATE_PENDING,
+            info_data={
+                "invoice_id": "inv_overpay_ref_1",
+                "currency": "USD",
+                "status": "awaiting_payment",
+                "is_test": True,
+            },
+        )
+        event.paymos_payments = [payment]
+
+        # 1. Confirm payment via real invoice.paid_over webhook so info_data["status"] == "paid_over"
+        view = PaymosWebhookView.as_view(now_seconds=now, deduplicator=EventDeduplicator())
+        raw_webhook = json.dumps(
+            {
+                "event_id": "evt_overpay_ref_1",
+                "event_type": "invoice.paid_over",
+                "version": 1,
+                "occurred_at": now,
+                "data": {
+                    "invoice_id": "inv_overpay_ref_1",
+                    "project_id": "prj_overpay_1",
+                    "status": "paid_over",
+                    "is_test": True,
+                    "order": {"amount": "50.00", "currency": "USD"},
+                },
+            }
+        ).encode("utf-8")
+        sig = build_webhook_signature_header(secret, now, raw_webhook)
+        webhook_resp = view(
+            _MockHttpRequest(
+                method="POST",
+                body=raw_webhook,
+                headers={"X-Webhook-Signature": sig},
+                event=event,
+            )
+        )
+        assert webhook_resp.status_code == 200
+        assert payment.state == OrderPaymentStates.PAYMENT_STATE_CONFIRMED
+        assert payment.info_data["status"] == "paid_over"
+
+        provider = PaymosPaymentProvider(event, api_base_url=srv.base_url, allow_loopback_http=True)
+
+        # 2. mode="full" (default and explicit) MUST fail closed with 0 API refund calls
+        for idx, extra_info in enumerate(({}, {"mode": "full"}), start=1):
+            full_refund = _MockOrderRefund(
+                order=order,
+                payment=payment,
+                amount=Decimal("50.00"),
+                local_id=idx,
+                info_data=dict(extra_info),
+            )
+            with pytest.raises(PaymentException, match="overpaid"):
+                provider.execute_refund(full_refund)
+            assert full_refund.state == OrderRefundStates.REFUND_STATE_CREATED
+        assert api_calls == []
+
+        # 3. Case/whitespace variant "  PAID_OVER  " is also rejected with 0 API calls
+        padded_payment = _MockOrderPayment(
+            order=order,
+            amount=Decimal("50.00"),
+            local_id=2,
+            state=OrderPaymentStates.PAYMENT_STATE_CONFIRMED,
+            info_data={"invoice_id": "inv_overpay_ref_2", "status": "  PAID_OVER  ", "is_test": True},
+        )
+        padded_refund = _MockOrderRefund(order=order, payment=padded_payment, amount=Decimal("50.00"), local_id=3)
+        with pytest.raises(PaymentException, match="overpaid"):
+            provider.execute_refund(padded_refund)
+        assert api_calls == []
+
+        # 4. mode="overpayment" STILL succeeds and calls POST /v1/refunds with mode="overpayment"
+        overpay_refund = _MockOrderRefund(
+            order=order,
+            payment=payment,
+            amount=Decimal("5.00"),
+            local_id=4,
+            info_data={"mode": "overpayment"},
+        )
+        provider.execute_refund(overpay_refund)
+        assert overpay_refund.state == OrderRefundStates.REFUND_STATE_TRANSIT
+        assert overpay_refund.info_data["withdrawal_id"] == "wdr_overpayment_1"
+        assert overpay_refund.info_data["mode"] == "overpayment"
+        assert len(api_calls) == 1
+        assert api_calls[0]["path"] == "/v1/refunds"
+        assert api_calls[0]["body"]["invoice_id"] == "inv_overpay_ref_1"
+        assert api_calls[0]["body"]["mode"] == "overpayment"
+
